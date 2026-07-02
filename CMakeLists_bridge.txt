@@ -1,0 +1,30 @@
+# CMakeLists.txt -- build optris_energy_bridge.dll (Windows x64, MSVC)
+# Point IRIMAGER_SDK at the Direct SDK folder that matches your camera.
+cmake_minimum_required(VERSION 3.15)
+project(optris_energy_bridge CXX)
+set(CMAKE_CXX_STANDARD 14)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# e.g. -DIRIMAGER_SDK="C:/path/to/irDirectSDK"
+set(IRIMAGER_SDK "" CACHE PATH "Root of the Optris Direct SDK")
+if(NOT IRIMAGER_SDK)
+  message(FATAL_ERROR "Set -DIRIMAGER_SDK to your Direct SDK root (has include/ and lib/).")
+endif()
+
+add_library(optris_energy_bridge SHARED optris_energy_bridge.cpp)
+
+target_include_directories(optris_energy_bridge PRIVATE
+  "${IRIMAGER_SDK}/include"
+  "${IRIMAGER_SDK}/include/libirimager")
+
+find_library(IRIMAGER_LIB NAMES libirimager irimager
+  PATHS "${IRIMAGER_SDK}/lib" "${IRIMAGER_SDK}/lib/x64" "${IRIMAGER_SDK}/sdk/x64")
+if(NOT IRIMAGER_LIB)
+  message(FATAL_ERROR "libirimager import lib (.lib) not found under IRIMAGER_SDK.")
+endif()
+
+target_link_libraries(optris_energy_bridge PRIVATE "${IRIMAGER_LIB}")
+
+# Output a clean name next to your app's other DLLs (the sdk/x64 folder).
+set_target_properties(optris_energy_bridge PROPERTIES
+  OUTPUT_NAME "optris_energy_bridge" PREFIX "")

@@ -235,3 +235,9 @@ Desktop.ini
 /sdk/
 /bin/
 /.idea/
+/Log_Sannah/
+build.bat
+build_app.spec
+INTEGRATION.md
+/.claude/
+installer/Optris_IR_ESCA_setup.exe

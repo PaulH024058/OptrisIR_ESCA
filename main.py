@@ -2,6 +2,7 @@
 # Licensed under CC BY-NC 4.0
 
 import os
+import re
 import sys
 import time
 import struct
@@ -14,9 +15,8 @@ import webbrowser
 import numpy as np
 import h5py
 import cv2
-
+import shutil
 from PySide6 import QtCore, QtGui, QtWidgets
-
 import matplotlib
 matplotlib.use("QtAgg")
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
@@ -24,15 +24,31 @@ from matplotlib.backends.backend_qtagg import NavigationToolbar2QT as Navigation
 from matplotlib.figure import Figure
 from matplotlib.widgets import RectangleSelector
 
+# Real measured radiance support (energy bridge + calibration).
+try:
+    from energy_bridge import OptrisEnergyBridge
+    from radiance_calibration import EnergyRadianceCalibration
+except Exception:
+    OptrisEnergyBridge = None
+    EnergyRadianceCalibration = None
+
 def resource_dir() -> Path:
     # In PyInstaller onefile, resources get unpacked to sys._MEIPASS
     if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
         return Path(sys._MEIPASS)
     return Path(__file__).resolve().parent
 
+def appdata_roaming_dir() -> Path:
+    # %APPDATA% on Windows = roaming
+    p = os.environ.get("APPDATA", "")
+    if not p:
+        # fallback (rare)
+        p = str(Path.home() / "AppData" / "Roaming")
+    return Path(p)
+
 SIGMA = 5.670374419e-8
 DEFAULT_FPS = 27
-DEFAULT_T_RANGE = (0, 250)  # you confirmed this fixes your init
+DEFAULT_T_RANGE = (-20, 100)  # you confirmed this fixes your init
 
 
 # ============================================================
@@ -46,9 +62,52 @@ APP_NAME = "Optris_IR_ESCA"
 APP_VERSION = "1.0.0"
 BUILD_DATE = datetime.now().strftime("%Y-%m-%d")
 MANUAL_URL = (
-    "https://www.notion.so/paulhiret/"
-    "IRCamera-Imager-UB-User-Procedure-2735aa0ff72f80b58024c86f0eb73271"
+    "https://github.com/Onyxmind024058/OptrisIR_ESCA/blob/main/README.md"
 )
+
+def ensure_sdk_in_appdata(
+    sdk_folder_name: str = "sdk",
+    required_files: tuple[str, ...] = ("generic.xml", "Formats.def"),
+) -> Path:
+    """
+    Ensure the SDK folder exists in %APPDATA%\\APP_ID\\sdk.
+    If missing (or missing required files), copy from bundled resources.
+
+    Returns: path to the *installed* SDK directory in AppData.
+    """
+    src_base = resource_dir()
+    src_sdk = src_base / sdk_folder_name
+
+    dst_root = appdata_roaming_dir() / APP_NAME
+    dst_sdk = dst_root / sdk_folder_name
+
+    # Decide if we need to copy
+    need_copy = not dst_sdk.exists()
+    if not need_copy:
+        for rf in required_files:
+            if not (dst_sdk / rf).exists():
+                need_copy = True
+                break
+
+    if not need_copy:
+        return dst_sdk
+
+    if not src_sdk.exists():
+        raise FileNotFoundError(
+            f"Bundled SDK folder not found at:\n{src_sdk}\n"
+            f"Cannot install SDK to AppData."
+        )
+
+    dst_root.mkdir(parents=True, exist_ok=True)
+
+    # Replace destination to avoid partial installs
+    if dst_sdk.exists():
+        shutil.rmtree(dst_sdk, ignore_errors=True)
+
+    shutil.copytree(src_sdk, dst_sdk)
+
+    return dst_sdk
+
 
 def get_sdk_dir() -> Path:
     """
@@ -108,6 +167,35 @@ def _check_paths():
     return str(dll_path), str(CONFIG_XML)
 
 
+# ============================================================
+# Camera selection (edits <serial>/<calipath> in generic.xml so the
+# user doesn't have to open the file by hand)
+# ============================================================
+def list_camera_profiles() -> list[str]:
+    """Serials with a Califiles_SN<serial> folder next to generic.xml."""
+    root = CONFIG_XML.parent
+    return sorted(
+        p.name[len("Califiles_SN"):]
+        for p in root.glob("Califiles_SN*")
+        if p.is_dir()
+    )
+
+
+def get_active_camera_serial() -> Optional[str]:
+    m = re.search(r"<serial>\s*(.*?)\s*</serial>", CONFIG_XML.read_text(encoding="utf-8"))
+    return m.group(1) if m else None
+
+
+def set_active_camera_serial(serial: str) -> None:
+    """Point generic.xml's <serial> and <calipath> at the given camera."""
+    text = CONFIG_XML.read_text(encoding="utf-8")
+    text, n1 = re.subn(r"(<serial>)\s*.*?\s*(</serial>)", rf"\g<1>{serial}\g<2>", text, count=1)
+    text, n2 = re.subn(r"(<calipath>).*?(</calipath>)", rf"\g<1>sdk\\Califiles_SN{serial}\g<2>", text, count=1)
+    if not n1 or not n2:
+        raise RuntimeError("generic.xml is missing <serial> or <calipath>; cannot switch camera.")
+    CONFIG_XML.write_text(text, encoding="utf-8")
+
+
 def planck_integrated_radiance_75_14um(T_kelvin: float, n=2000) -> float:
     """Integrate Planck spectral radiance B_lambda over 7.5–14 µm."""
     h = 6.62607015e-34
@@ -150,6 +238,7 @@ def log_file_path() -> Path:
 class FrameBundle:
     raw_u16: Optional[np.ndarray]        # (H,W) uint16
     temp_c_wo_emi: np.ndarray            # (H,W) float64
+    energy_u16: Optional[np.ndarray] = None   # (H,W) uint16, real measured radiometric signal
 
 
 # ============================================================
@@ -370,7 +459,14 @@ class MplImageWidget(QtWidgets.QWidget):
         self._vmin = None
         self._vmax = None
 
-        # ROI selector
+        # ROI selector (created once; only rebuilt if the axes get cleared)
+        self._selector = None
+        self._make_selector()
+
+        # cursor readout
+        self._cid_move = self.canvas.mpl_connect("motion_notify_event", self._on_mouse_move)
+
+    def _make_selector(self):
         self._selector = RectangleSelector(
             self.ax, self._on_select,
             useblit=True,
@@ -378,9 +474,6 @@ class MplImageWidget(QtWidgets.QWidget):
             interactive=True
         )
         self._selector.set_active(True)
-
-        # cursor readout
-        self._cid_move = self.canvas.mpl_connect("motion_notify_event", self._on_mouse_move)
 
     def set_cmap(self, cmap: str):
         self._cmap = cmap
@@ -396,8 +489,27 @@ class MplImageWidget(QtWidgets.QWidget):
             self.canvas.draw_idle()
 
     def clear_roi(self):
-        # RectangleSelector doesn't have "clear", so we just emit None
+        # RectangleSelector has no "clear": hide its artists and redraw.
+        try:
+            self._selector.set_visible(False)
+        except Exception:
+            pass
+        self.canvas.draw_idle()
         self.roiChanged.emit(None)
+
+    def show_roi_rect(self, roi: Optional[Tuple[int, int, int, int]]):
+        """Programmatically draw (or hide) the selector rectangle, e.g. when
+        a ROI is picked from the saved ROI list rather than dragged by hand."""
+        if roi is None:
+            self.clear_roi()
+            return
+        x0, y0, x1, y1 = roi
+        try:
+            self._selector.extents = (x0, x1, y0, y1)
+            self._selector.set_visible(True)
+        except Exception:
+            pass
+        self.canvas.draw_idle()
 
     def set_image(self, data2d: np.ndarray, raw_u16: Optional[np.ndarray], label: str,
                   vmin: Optional[float], vmax: Optional[float], cmap: str):
@@ -420,6 +532,9 @@ class MplImageWidget(QtWidgets.QWidget):
             self.cbar = self.fig.colorbar(self.im, ax=self.ax, fraction=0.046, pad=0.04)
             self.cbar.set_label(label)
 
+            # ax.clear() above wiped out the selector's artists -> rebuild it once.
+            self._make_selector()
+
         else:
             # Update existing image (fast, no new axes)
             self.im.set_data(data2d)
@@ -434,20 +549,6 @@ class MplImageWidget(QtWidgets.QWidget):
                 self.cbar.update_normal(self.im)
 
         self.canvas.draw_idle()
-
-        # Recreate selector bound to current axes (avoid stacking selectors)
-        try:
-            self._selector.set_active(False)
-        except Exception:
-            pass
-
-        self._selector = RectangleSelector(
-            self.ax, self._on_select,
-            useblit=True,
-            button=[1],
-            interactive=True
-        )
-        self._selector.set_active(True)
 
     def _on_select(self, eclick, erelease):
         if self._data is None:
@@ -495,6 +596,110 @@ class MplImageWidget(QtWidgets.QWidget):
 
 
 # ============================================================
+# ROI list dialog
+# ============================================================
+class RoiListDialog(QtWidgets.QDialog):
+    """Manage saved ROIs: select/rename/delete, and compute per-ROI emissivity
+    using whichever method matches the app's current mode (Temperature ->
+    TC/Planck, Radiance -> blackbody radiance)."""
+
+    COLS = ("Name", "Coords", "Mean Temp (C)", "Mean Radiance", "eps", "Method", "")
+
+    def __init__(self, main_window: "MainWindow"):
+        super().__init__(main_window)
+        self.mw = main_window
+        self.setWindowTitle("ROI list")
+        self.resize(760, 360)
+
+        layout = QtWidgets.QVBoxLayout(self)
+
+        self.table = QtWidgets.QTableWidget(0, len(self.COLS))
+        self.table.setHorizontalHeaderLabels(self.COLS)
+        self.table.verticalHeader().setVisible(False)
+        self.table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
+        layout.addWidget(self.table)
+
+        btn_row = QtWidgets.QHBoxLayout()
+        self.btn_refresh = QtWidgets.QPushButton("Refresh (T / Radiance / eps)")
+        self.btn_refresh.clicked.connect(self.refresh_all)
+        btn_row.addWidget(self.btn_refresh)
+        btn_row.addStretch(1)
+        btn_close = QtWidgets.QPushButton("Close")
+        btn_close.clicked.connect(self.accept)
+        btn_row.addWidget(btn_close)
+        layout.addLayout(btn_row)
+
+        self.rebuild_rows()
+
+    def rebuild_rows(self):
+        self.table.setRowCount(0)
+        for i, entry in enumerate(self.mw.roi_list):
+            self._add_row(i, entry)
+
+    def _add_row(self, i: int, entry: dict):
+        self.table.insertRow(i)
+
+        self.table.setItem(i, 0, QtWidgets.QTableWidgetItem(entry["name"]))
+
+        x0, y0, x1, y1 = entry["coords"]
+        coords_item = QtWidgets.QTableWidgetItem(f"x[{x0}:{x1}] y[{y0}:{y1}]")
+        coords_item.setFlags(coords_item.flags() & ~QtCore.Qt.ItemIsEditable)
+        self.table.setItem(i, 1, coords_item)
+
+        for col in (2, 3, 4, 5):
+            it = QtWidgets.QTableWidgetItem("")
+            it.setFlags(it.flags() & ~QtCore.Qt.ItemIsEditable)
+            self.table.setItem(i, col, it)
+
+        actions = QtWidgets.QWidget()
+        h = QtWidgets.QHBoxLayout(actions)
+        h.setContentsMargins(0, 0, 0, 0)
+        btn_select = QtWidgets.QPushButton("Select")
+        btn_delete = QtWidgets.QPushButton("Delete")
+        h.addWidget(btn_select)
+        h.addWidget(btn_delete)
+        self.table.setCellWidget(i, 6, actions)
+
+        btn_select.clicked.connect(lambda _, idx=i: self.select_roi(idx))
+        btn_delete.clicked.connect(lambda _, idx=i: self.delete_roi(idx))
+
+    def select_roi(self, idx: int):
+        entry = self.mw.roi_list[idx]
+        coords = entry["coords"]
+        self.mw.roi = coords
+        x0, y0, x1, y1 = coords
+        self.mw.lbl_roi.setText(f"ROI: x[{x0}:{x1}] y[{y0}:{y1}] ({entry['name']})")
+        self.mw.img_widget.show_roi_rect(coords)
+        self.mw.refresh_display()
+        self.mw._log(f"Active ROI set from list: {entry['name']}")
+
+    def delete_roi(self, idx: int):
+        entry = self.mw.roi_list.pop(idx)
+        self.mw._log(f"Removed {entry['name']} from ROI list")
+        self.rebuild_rows()
+
+    def refresh_all(self):
+        bundle = self.mw._current_bundle()
+        if bundle is None:
+            self.mw._log("ROI list: no frame to measure")
+            return
+        temp_c, _ = self.mw._bundle_view(bundle)
+        for i, entry in enumerate(self.mw.roi_list):
+            entry["name"] = self.table.item(i, 0).text() or entry["name"]
+            coords = entry["coords"]
+            mean_t = float(np.nanmean(self.mw._roi_slice(temp_c, coords)))
+            _, rad = self.mw._bundle_view(bundle)
+            mean_r = float(np.nanmean(self.mw._roi_slice(rad, coords)))
+            eps, method = self.mw._emissivity_for_roi(bundle, coords)
+
+            self.table.item(i, 2).setText(f"{mean_t:.2f}")
+            self.table.item(i, 3).setText(f"{mean_r:.6e}")
+            self.table.item(i, 4).setText(f"{eps:.6f}" if not np.isnan(eps) else "n/a")
+            self.table.item(i, 5).setText(method)
+        self.mw._log("ROI list refreshed")
+
+
+# ============================================================
 # Main GUI
 # ============================================================
 class MainWindow(QtWidgets.QMainWindow):
@@ -522,6 +727,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.current_index = 0
         self.last_bundle: Optional[FrameBundle] = None
         self.roi: Optional[Tuple[int, int, int, int]] = None
+        self.roi_list: list[dict] = []                       # saved ROIs: {"name": str, "coords": (x0,y0,x1,y1)}
+        self.rad_cal = None                                  # EnergyRadianceCalibration or None
+        self._cal_points: list[tuple[float, float]] = []     # (mean_energy_counts, T_degC)
 
         # build UI
         self._build_menu()
@@ -589,6 +797,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         view_menu = mb.addMenu("View")
         act_clear_roi = QtGui.QAction("Clear ROI", self)
+        act_roi_list = QtGui.QAction("ROI list...", self)
         act_auto_scale = QtGui.QAction("Auto scale", self)
         act_freeze = QtGui.QAction("Freeze scale from frame", self)
         act_light = QtGui.QAction("Light mode", self, checkable=True)
@@ -604,10 +813,12 @@ class MainWindow(QtWidgets.QMainWindow):
         view_menu.addAction(act_dark)
 
         view_menu.addAction(act_clear_roi)
+        view_menu.addAction(act_roi_list)
         view_menu.addAction(act_auto_scale)
         view_menu.addAction(act_freeze)
 
         act_clear_roi.triggered.connect(self.clear_roi)
+        act_roi_list.triggered.connect(self.open_roi_list_dialog)
         act_auto_scale.triggered.connect(lambda: self.chk_auto.setChecked(True))
         act_freeze.triggered.connect(self.freeze_scale_from_frame)
 
@@ -672,6 +883,9 @@ class MainWindow(QtWidgets.QMainWindow):
         # Connection box
         conn_box = QtWidgets.QGroupBox("Connection")
         conn_layout = QtWidgets.QGridLayout(conn_box)
+
+        self.combo_serial = QtWidgets.QComboBox()
+        self._refresh_camera_list()
         self.btn_connect = QtWidgets.QPushButton("Connect")
         self.btn_disconnect = QtWidgets.QPushButton("Disconnect")
         self.lamp_connected = QtWidgets.QLabel("Disconnected")
@@ -680,10 +894,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.lamp_recording = QtWidgets.QLabel("Not Recording")
         self.lamp_recording.setAlignment(QtCore.Qt.AlignCenter)
         self.lamp_recording.setStyleSheet("background:#666666; color:white; font-weight:600; padding:4px; border-radius:6px;")
-        conn_layout.addWidget(self.btn_connect, 0, 0)
-        conn_layout.addWidget(self.btn_disconnect, 0, 1)
-        conn_layout.addWidget(self.lamp_connected, 1, 0)
-        conn_layout.addWidget(self.lamp_recording, 1, 1)
+        conn_layout.addWidget(QtWidgets.QLabel("Camera"), 0, 0)
+        conn_layout.addWidget(self.combo_serial, 0, 1)
+        conn_layout.addWidget(self.btn_connect, 1, 0)
+        conn_layout.addWidget(self.btn_disconnect, 1, 1)
+        conn_layout.addWidget(self.lamp_connected, 2, 0)
+        conn_layout.addWidget(self.lamp_recording, 2, 1)
         right.addWidget(conn_box)
 
         self.btn_connect.clicked.connect(self.connect_camera)
@@ -780,10 +996,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self.lbl_roi = QtWidgets.QLabel("ROI: none")
         self.btn_clear_roi = QtWidgets.QPushButton("Clear ROI")
         self.btn_clear_roi.clicked.connect(self.clear_roi)
+        self.btn_add_roi = QtWidgets.QPushButton("Add ROI to list")
+        self.btn_add_roi.clicked.connect(self.add_roi_to_list)
+        self.btn_roi_list = QtWidgets.QPushButton("ROI list...")
+        self.btn_roi_list.clicked.connect(self.open_roi_list_dialog)
 
         meas_form.addRow("Mean Temp (°C)", self.ed_mean_temp)
         meas_form.addRow("Mean Radiance", self.ed_mean_rad)
         meas_form.addRow(self.lbl_roi, self.btn_clear_roi)
+        meas_form.addRow(self.btn_add_roi, self.btn_roi_list)
         right.addWidget(meas_box)
 
         # Emissivity tools
@@ -822,6 +1043,35 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_planck.clicked.connect(self.compute_emissivity_planck)
         self.btn_bb.clicked.connect(self.compute_emissivity_bb)
         right.addWidget(emi_box)
+
+        # Radiance calibration (energy buffer -> absolute radiance)
+        cal_box = QtWidgets.QGroupBox("Radiance calibration (energy to W/m2/sr)")
+        cal_layout = QtWidgets.QGridLayout(cal_box)
+
+        self.spin_cal_T = QtWidgets.QDoubleSpinBox()
+        self.spin_cal_T.setRange(-50.0, 2000.0)
+        self.spin_cal_T.setDecimals(1)
+        self.spin_cal_T.setValue(25.0)
+
+        self.btn_cal_grab = QtWidgets.QPushButton("Grab reference @ T (ROI/full)")
+        self.btn_cal_build = QtWidgets.QPushButton("Build calibration")
+        self.btn_cal_clear = QtWidgets.QPushButton("Clear points")
+        self.lbl_cal_pts = QtWidgets.QLabel("Points: 0")
+        self.lbl_cal_status = QtWidgets.QLabel("Not calibrated (radiance = fallback)")
+        self.lbl_cal_status.setWordWrap(True)
+
+        cal_layout.addWidget(QtWidgets.QLabel("BB Temp (degC):"), 0, 0)
+        cal_layout.addWidget(self.spin_cal_T, 0, 1)
+        cal_layout.addWidget(self.btn_cal_grab, 1, 0, 1, 2)
+        cal_layout.addWidget(self.lbl_cal_pts, 2, 0)
+        cal_layout.addWidget(self.btn_cal_clear, 2, 1)
+        cal_layout.addWidget(self.btn_cal_build, 3, 0, 1, 2)
+        cal_layout.addWidget(self.lbl_cal_status, 4, 0, 1, 2)
+
+        self.btn_cal_grab.clicked.connect(self.cal_grab_reference)
+        self.btn_cal_build.clicked.connect(self.cal_build)
+        self.btn_cal_clear.clicked.connect(self.cal_clear)
+        right.addWidget(cal_box)
 
         # Actions
         act_box = QtWidgets.QGroupBox("Actions")
@@ -904,6 +1154,7 @@ class MainWindow(QtWidgets.QMainWindow):
             pass
 
     def _set_connected(self, ok: bool):
+        self.combo_serial.setEnabled(not ok)
         self.btn_connect.setEnabled(not ok)
         self.btn_disconnect.setEnabled(ok)
         self.btn_live.setEnabled(ok)
@@ -922,10 +1173,11 @@ class MainWindow(QtWidgets.QMainWindow):
             self.lamp_recording.setText("Not Recording")
             self.lamp_recording.setStyleSheet("background:#666666; color:white; font-weight:600; padding:4px; border-radius:6px;")
 
-    def _roi_slice(self, arr: np.ndarray) -> np.ndarray:
-        if self.roi is None:
+    def _roi_slice(self, arr: np.ndarray, roi: Optional[Tuple[int, int, int, int]] = None) -> np.ndarray:
+        roi = self.roi if roi is None else roi
+        if roi is None:
             return arr
-        x0, y0, x1, y1 = self.roi
+        x0, y0, x1, y1 = roi
         return arr[y0:y1, x0:x1]
 
     def _bundle_view(self, bundle: FrameBundle) -> tuple[np.ndarray, np.ndarray]:
@@ -935,7 +1187,16 @@ class MainWindow(QtWidgets.QMainWindow):
         T_k = bundle.temp_c_wo_emi + 273.15
         corr = (eps * tau) ** 0.25
         temp_c = (T_k / corr) - 273.15
-        rad = (SIGMA * (T_k ** 4)) / tau
+
+        energy = getattr(bundle, "energy_u16", None)
+        cal = getattr(self, "rad_cal", None)
+        #if energy is not None and cal is not None and getattr(cal, "valid", False):
+            # REAL measured in-band radiance from the camera energy buffer
+            #rad = cal.apply(energy) / tau
+#        else:
+#            # Fallback: radiance derived from temperature (Stefan-Boltzmann)
+#            rad = (SIGMA * (T_k ** 4)) / tau
+        rad = energy
         return temp_c, rad
 
     def _current_bundle(self) -> Optional[FrameBundle]:
@@ -970,6 +1231,20 @@ class MainWindow(QtWidgets.QMainWindow):
         self.lbl_roi.setText("ROI: none")
         self.img_widget.clear_roi()
         self.refresh_display()
+
+    def add_roi_to_list(self):
+        if self.roi is None:
+            QtWidgets.QMessageBox.information(
+                self, "No ROI", "Draw a ROI on the image first (drag a rectangle).")
+            return
+        name = f"ROI {len(self.roi_list) + 1}"
+        self.roi_list.append({"name": name, "coords": self.roi})
+        x0, y0, x1, y1 = self.roi
+        self._log(f"Added {name} to ROI list: x[{x0}:{x1}] y[{y0}:{y1}]")
+
+    def open_roi_list_dialog(self):
+        dlg = RoiListDialog(self)
+        dlg.exec()
 
     # ---------------- scale ----------------
     def on_scale_changed(self):
@@ -1059,7 +1334,28 @@ class MainWindow(QtWidgets.QMainWindow):
         self._show_bundle(bundle)
 
     # ---------------- camera connect ----------------
+    def _refresh_camera_list(self):
+        """Populate the camera dropdown from Califiles_SN* folders, selecting
+        whichever serial is currently active in generic.xml."""
+        serials = list_camera_profiles()
+        active = get_active_camera_serial()
+        self.combo_serial.blockSignals(True)
+        self.combo_serial.clear()
+        self.combo_serial.addItems([f"SN{s}" for s in serials])
+        if active and active in serials:
+            self.combo_serial.setCurrentText(f"SN{active}")
+        self.combo_serial.blockSignals(False)
+
     def connect_camera(self):
+        serial = self.combo_serial.currentText().removeprefix("SN")
+        if serial:
+            try:
+                set_active_camera_serial(serial)
+                self._log(f"Camera selection: SN{serial}")
+            except Exception as e:
+                QtWidgets.QMessageBox.critical(self, "Camera selection error", str(e))
+                self._log(f"Camera selection error: {e}")
+                return
         try:
             self.cam.connect()
             self.cam.set_temperature_range(*DEFAULT_T_RANGE)
@@ -1196,35 +1492,115 @@ class MainWindow(QtWidgets.QMainWindow):
         self.current_index = idx
         self.refresh_display()
 
+    # ---------------- radiance calibration ----------------
+    def cal_grab_reference(self):
+        bundle = self._current_bundle()
+        if bundle is None:
+            self._log("Calibration: no frame; capture or start live first.")
+            return
+        energy = getattr(bundle, "energy_u16", None)
+        if energy is None:
+            self._log("Calibration: frame has no energy data (need the energy bridge).")
+            QtWidgets.QMessageBox.warning(
+                self, "No energy data",
+                "The current frame has no measured energy.\n"
+                "Connect through the energy bridge (optris_energy_bridge.dll) to "
+                "get the real radiometric signal.")
+            return
+        counts = float(np.nanmean(self._roi_slice(energy.astype(np.float64))))
+        T = float(self.spin_cal_T.value())
+        self._cal_points.append((counts, T))
+        self.lbl_cal_pts.setText(f"Points: {len(self._cal_points)}")
+        self._log(f"Calibration point: T={T:.1f} C  mean energy={counts:.1f} counts")
+
+    def cal_clear(self):
+        self._cal_points = []
+        self.rad_cal = None
+        self.lbl_cal_pts.setText("Points: 0")
+        self.lbl_cal_status.setText("Not calibrated (radiance = fallback)")
+        self._log("Calibration cleared")
+        self.refresh_display()
+
+    def cal_build(self):
+        if EnergyRadianceCalibration is None:
+            QtWidgets.QMessageBox.critical(
+                self, "Missing module",
+                "radiance_calibration.py was not found next to the app.")
+            return
+        if len(self._cal_points) < 2:
+            QtWidgets.QMessageBox.information(
+                self, "Need more points",
+                "Grab at least 2 references at different blackbody temperatures.")
+            return
+        counts = [c for c, _ in self._cal_points]
+        temps = [t for _, t in self._cal_points]
+        try:
+            self.rad_cal = EnergyRadianceCalibration.from_references(counts, temps)
+        except Exception as e:
+            QtWidgets.QMessageBox.critical(self, "Calibration error", str(e))
+            self._log(f"Calibration error: {e}")
+            return
+        self.lbl_cal_status.setText(
+            f"Calibrated ({len(self._cal_points)} pts): linear R2={self.rad_cal.r2_linear:.5f}")
+        for ln in self.rad_cal.report().splitlines():
+            self._log(ln)
+        self.refresh_display()
+
     # ---------------- emissivity tools ----------------
+    def _emissivity_tc(self, bundle: FrameBundle, roi: Optional[Tuple[int, int, int, int]]) -> float:
+        """Emissivity from a reference (thermocouple) temperature.
+
+        The camera's own thermal channel (`temp_c_wo_emi`) is always reported
+        at emissivity=1, i.e. it's the apparent blackbody temperature whose
+        in-band Planck radiance equals whatever the detector actually received:
+            L_detected = PlanckBand(T_cam_eps1)
+        The real object, at its true temperature T_true (thermocouple) and
+        true emissivity eps, emits (tau=1, no reflected background):
+            L_object = eps * PlanckBand(T_true)
+        Since L_detected == L_object:
+            eps = PlanckBand(T_cam_eps1) / PlanckBand(T_true)
+        Both sides use the *same* band integral, so detector-specific
+        calibration constants cancel out -- no energy bridge/calibration needed.
+        """
+        T_true = float(self.spin_tc.value()) + 273.15
+        T_cam_eps1 = float(np.nanmean(self._roi_slice(bundle.temp_c_wo_emi, roi))) + 273.15
+        L_cam = planck_integrated_radiance_75_14um(T_cam_eps1)
+        L_true = planck_integrated_radiance_75_14um(T_true)
+        return L_cam / L_true if L_true > 0 else float("nan")
+
+    def _emissivity_bb(self, bundle: FrameBundle, roi: Optional[Tuple[int, int, int, int]]) -> float:
+        bb = float(self.spin_bb_rad.value())
+        if bb <= 0:
+            return float("nan")
+        _, rad = self._bundle_view(bundle)
+        measured_radiance = float(np.nanmean(self._roi_slice(rad, roi)))
+        return measured_radiance / bb
+
+    def _emissivity_for_roi(self, bundle: FrameBundle, roi: Optional[Tuple[int, int, int, int]]) -> Tuple[float, str]:
+        """Auto-pick the calculation method from the current display mode:
+        Temperature mode -> thermocouple/Planck, Radiance mode -> blackbody radiance."""
+        if self.mode == "Temperature":
+            return self._emissivity_tc(bundle, roi), "TC/Planck"
+        return self._emissivity_bb(bundle, roi), "BB radiance"
+
     def compute_emissivity_planck(self):
         bundle = self._current_bundle()
         if bundle is None:
             self._log("Planck emissivity: no data")
             return
-
-        Tc = float(self.spin_tc.value())
-        T = Tc + 273.15
-
-        _, rad = self._bundle_view(bundle)
-        measured_radiance = float(np.nanmean(self._roi_slice(rad)))
-        bb = planck_integrated_radiance_75_14um(T)
-        eps = measured_radiance / bb if bb > 0 else float("nan")
+        eps = self._emissivity_tc(bundle, self.roi)
         self.ed_emi_planck.setText(f"{eps:.6f}")
-        self._log(f"Planck emissivity: {eps:.6f}")
+        self._log(f"Planck emissivity: eps={eps:.6f}")
 
     def compute_emissivity_bb(self):
         bundle = self._current_bundle()
         if bundle is None:
             self._log("BB emissivity: no data")
             return
-        bb = float(self.spin_bb_rad.value())
-        if bb <= 0:
+        if float(self.spin_bb_rad.value()) <= 0:
             self._log("BB emissivity: radiance must be > 0")
             return
-        _, rad = self._bundle_view(bundle)
-        measured_radiance = float(np.nanmean(self._roi_slice(rad)))
-        eps = measured_radiance / bb
+        eps = self._emissivity_bb(bundle, self.roi)
         self.ed_emi_bb.setText(f"{eps:.6f}")
         self._log(f"BB emissivity: {eps:.6f}")
 
@@ -1463,8 +1839,16 @@ class MainWindow(QtWidgets.QMainWindow):
 # Splash + main
 # ============================================================
 def main():
+    sdk_dir = ensure_sdk_in_appdata()
     dll_path, cfg = _check_paths()
-    cam = OptrisIR(dll_path, cfg)
+
+    # Prefer the C++ energy bridge (real measured radiance) when its DLL is present;
+    # otherwise fall back to the flat-C camera (temperature only).
+    bridge_dll = str(SDK_DIR / "optris_energy_bridge.dll")
+    if OptrisEnergyBridge is not None and os.path.exists(bridge_dll):
+        cam = OptrisEnergyBridge(bridge_dll, cfg, frame_factory=FrameBundle)
+    else:
+        cam = OptrisIR(dll_path, cfg)
 
     app = QtWidgets.QApplication(sys.argv)
 
