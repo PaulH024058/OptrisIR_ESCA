@@ -17,11 +17,13 @@ PrivilegesRequiredOverridesAllowed=dialog
 
 
 [Files]
-Source: "dist\OptrisIR_ESCA\OptrisIR_ESCA.exe"; DestDir: "{app}"; Flags: ignoreversion
+; Whole one-folder build (exe + all DLLs + sdk\, flat, no _internal) in one go.
+; The app itself seeds a per-user, writable copy into %APPDATA% on first run
+; (see ensure_sdk_in_appdata() in main.py) -- generic.xml must stay writable
+; at runtime (camera selection) and neither {app} (Program Files in an
+; "install for all users" run) nor ProgramData are reliably writable by a
+; non-admin user, so there is no separate pre-seed step here anymore.
 Source: "dist\OptrisIR_ESCA\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs
-
-; Put SDK in auto appdata (per-user or all-users depending on choice)
-Source: "dist\OptrisIR_ESCA\_internal\sdk\*"; DestDir: "{autoappdata}\Optris_IR_ESCA\sdk"; Flags: recursesubdirs createallsubdirs
 [Icons]
 Name: "{group}\OptrisIR_ESCA"; Filename: "{app}\OptrisIR_ESCA.exe"
 Name: "{commondesktop}\OptrisIR_ESCA"; Filename: "{app}\OptrisIR_ESCA.exe"; Tasks: desktopicon

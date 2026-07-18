@@ -5,10 +5,11 @@ import os
 import re
 import sys
 import time
+import json
 import struct
 import ctypes as C
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional, Tuple
 import webbrowser
@@ -27,15 +28,27 @@ from matplotlib.widgets import RectangleSelector
 # Real measured radiance support (energy bridge + calibration).
 try:
     from energy_bridge import OptrisEnergyBridge
-    from radiance_calibration import EnergyRadianceCalibration
+    from radiance_calibration import (
+        EnergyRadianceCalibration, FilterDef, DEFAULT_BROADBAND_FILTER,
+        invert_planck_mono,
+    )
+    import calibration_store
 except Exception:
     OptrisEnergyBridge = None
     EnergyRadianceCalibration = None
+    FilterDef = None
+    DEFAULT_BROADBAND_FILTER = None
+    invert_planck_mono = None
+    calibration_store = None
 
 def resource_dir() -> Path:
-    # In PyInstaller onefile, resources get unpacked to sys._MEIPASS
-    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
-        return Path(sys._MEIPASS)
+    # When frozen, use the folder that actually contains the .exe on disk --
+    # NOT sys._MEIPASS. _MEIPASS is a private extraction dir (one-file) or
+    # the _internal subfolder (one-folder default), and bundled resources
+    # like sdk/ must instead sit next to the executable so they're visible
+    # and editable there regardless of build mode.
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parent
 
 def appdata_roaming_dir() -> Path:
@@ -56,12 +69,16 @@ DEFAULT_T_RANGE = (-20, 100)  # you confirmed this fixes your init
 # ============================================================
 BASE_DIR = resource_dir()
 ICON_PATH = BASE_DIR / "icon.ico"
-SPLASH_PATH = BASE_DIR / "splash.png"
+SPLASH_PATH = BASE_DIR / "splash_bg.png"
+MANUAL_PDF_PATH = BASE_DIR / "docs" / "USER_MANUAL.pdf"
+MANUAL_MD_PATH = BASE_DIR / "docs" / "USER_MANUAL.md"
 
 APP_NAME = "Optris_IR_ESCA"
 APP_VERSION = "1.0.0"
 BUILD_DATE = datetime.now().strftime("%Y-%m-%d")
-MANUAL_URL = (
+# Fallback only -- used if the bundled manual (MANUAL_PDF_PATH) is missing,
+# e.g. a checkout/build that hasn't generated docs/ yet.
+MANUAL_FALLBACK_URL = (
     "https://github.com/Onyxmind024058/OptrisIR_ESCA/blob/main/README.md"
 )
 
@@ -70,25 +87,28 @@ def ensure_sdk_in_appdata(
     required_files: tuple[str, ...] = ("generic.xml", "Formats.def"),
 ) -> Path:
     """
-    Ensure the SDK folder exists in %APPDATA%\\APP_ID\\sdk.
-    If missing (or missing required files), copy from bundled resources.
+    Ensure a per-user, writable SDK folder exists at %APPDATA%\\APP_NAME\\sdk,
+    seeded from the app's own folder (resource_dir()/sdk) if missing or
+    incomplete. An existing copy (e.g. with a camera already selected) is
+    left untouched.
 
-    Returns: path to the *installed* SDK directory in AppData.
+    generic.xml must stay writable at runtime -- camera selection rewrites
+    it in place -- and neither ProgramData nor Program Files are reliably
+    writable by a non-admin user (an "install for all users" run, or a
+    locked-down ProgramData ACL on a managed machine, both deny it). This
+    per-user AppData copy is what the app actually reads/writes, regardless
+    of install mode or admin rights.
+
+    Returns: path to the per-user SDK directory in AppData.
     """
-    src_base = resource_dir()
-    src_sdk = src_base / sdk_folder_name
+    src_sdk = resource_dir() / sdk_folder_name
 
     dst_root = appdata_roaming_dir() / APP_NAME
     dst_sdk = dst_root / sdk_folder_name
 
-    # Decide if we need to copy
-    need_copy = not dst_sdk.exists()
-    if not need_copy:
-        for rf in required_files:
-            if not (dst_sdk / rf).exists():
-                need_copy = True
-                break
-
+    need_copy = not dst_sdk.exists() or any(
+        not (dst_sdk / rf).exists() for rf in required_files
+    )
     if not need_copy:
         return dst_sdk
 
@@ -110,36 +130,8 @@ def ensure_sdk_in_appdata(
 
 
 def get_sdk_dir() -> Path:
-    """
-    Resolve SDK directory in this order:
-    1) ProgramData (common app data)  -> admin install
-    2) AppData/Roaming (user app data)-> per-user install
-    3) Local folder (dev / fallback)
-    """
-
-    # 1) Common AppData (C:\ProgramData)
-    common = Path(os.environ.get("PROGRAMDATA", "")) / APP_NAME / "sdk"
-    if common.exists():
-        return common
-
-    # 2) User AppData (C:\Users\...\AppData\Roaming)
-    user = Path(os.environ.get("APPDATA", "")) / APP_NAME / "sdk"
-    if user.exists():
-        return user
-
-    # 3) Development / bundled fallback
-    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
-        base = Path(sys._MEIPASS)
-    else:
-        base = Path(__file__).resolve().parent
-
-    fallback = base / "sdk"
-    if fallback.exists():
-        return fallback
-
-    raise FileNotFoundError(
-        "Optris SDK not found in ProgramData, AppData, or application folder."
-    )
+    """Always the per-user, writable AppData copy (see ensure_sdk_in_appdata)."""
+    return ensure_sdk_in_appdata()
 
 SDK_DIR = get_sdk_dir()
 CONFIG_XML = SDK_DIR / "generic.xml"
@@ -151,8 +143,57 @@ dll_path = SDK_DIR / DLL_NAME
 
 
 # ============================================================
-# Helpers
+# University of Basel styling (QSS), sourced from the Basel brand
+# design-system project (claude.ai/design, "University of Basel styling") --
+# see styles/basel-light.qss / styles/basel-dark.qss for the actual rules.
+# Mint (#A5D7D2) is the shared accent/focus/selection color in both themes;
+# Anthracite (#2D373C) is the primary chrome/text color in Light.
 # ============================================================
+ACCENT = "#A5D7D2"          # Basel mint -- accent/focus/selection, both themes
+ACCENT_DEEP_LIGHT = "#7CC2BB"   # mint hover shade used against the Light theme
+ACCENT_DEEP_DARK = "#8FC9C3"    # mint hover shade used against the Dark theme
+TEXT_LIGHT = "#2D373C"      # anthracite -- primary text/icon color in Light
+TEXT_DARK = "#F2F5F4"       # near-white -- primary text/icon color in Dark
+RED_LIGHT = "#D20537"       # Basel brand red -- alerts/destructive in Light
+RED_DARK = "#E24D6E"        # lightened brand red for Dark backgrounds
+
+STYLES_DIR = BASE_DIR / "styles"
+
+# A handful of selectors the Basel stylesheets don't define (they were
+# authored against a generic reference app, not against this app's specific
+# widget tree) but that this app still needs styled. Notably: Basel's own
+# ":disabled" rule lists QLineEdit/QTextEdit/QComboBox but omits
+# QSpinBox/QDoubleSpinBox -- without this, a disabled spin box (e.g.
+# emissivity/transmissivity while the camera isn't connected) renders
+# visually identical to an enabled one, silently ignoring input.
+_EXTRA_QSS_COMMON = """
+QScrollArea { border: none; background: transparent; }
+"""
+_EXTRA_QSS_LIGHT = _EXTRA_QSS_COMMON + """
+QSpinBox:disabled, QDoubleSpinBox:disabled {
+    background-color: #F4F6F5;
+    color: #999999;
+}
+"""
+_EXTRA_QSS_DARK = _EXTRA_QSS_COMMON + """
+QSpinBox:disabled, QDoubleSpinBox:disabled {
+    background-color: #20262A;
+    color: #5B6669;
+}
+"""
+
+
+def build_qss(theme: str) -> str:
+    dark = theme == "Dark"
+    fname = "basel-dark.qss" if dark else "basel-light.qss"
+    extra = _EXTRA_QSS_DARK if dark else _EXTRA_QSS_LIGHT
+    path = STYLES_DIR / fname
+    try:
+        return path.read_text(encoding="utf-8") + extra
+    except Exception:
+        return extra
+
+
 def _ts() -> str:
     return datetime.now().strftime("%H:%M:%S")
 
@@ -196,23 +237,6 @@ def set_active_camera_serial(serial: str) -> None:
     CONFIG_XML.write_text(text, encoding="utf-8")
 
 
-def planck_integrated_radiance_75_14um(T_kelvin: float, n=2000) -> float:
-    """Integrate Planck spectral radiance B_lambda over 7.5–14 µm."""
-    h = 6.62607015e-34
-    c = 2.99792458e8
-    k = 1.380649e-23
-
-    lam1 = 7.5e-6
-    lam2 = 14e-6
-
-    wl = np.linspace(lam1, lam2, n)
-    c1 = 2 * h * c**2
-    c2 = h * c / k
-
-    expo = np.exp(c2 / (wl * T_kelvin))
-    B = (c1 / (wl**5)) * (1.0 / (expo - 1.0))
-    return float(np.trapz(B, wl))
-
 def app_roaming_dir(app_name: str = APP_NAME) -> Path:
     # Windows roaming AppData (portable, user-specific)
     base = os.environ.get("APPDATA", None)
@@ -231,6 +255,32 @@ def log_file_path() -> Path:
     return ensure_log_dir() / f"{APP_NAME.replace(' ', '_')}_{datetime.now().strftime('%Y%m%d')}.log"
 
 
+_LOG_NAME_RE = re.compile(
+    rf"^{re.escape(APP_NAME.replace(' ', '_'))}_(\d{{8}})\.log$"
+)
+
+
+def cleanup_old_logs(retention_days: int = 30) -> None:
+    """Delete daily log files older than retention_days, so the logs folder
+    doesn't grow forever. Runs once per app startup. The file's date comes
+    from its name (YYYYMMDD, same format log_file_path() writes); anything
+    that doesn't match that pattern falls back to its filesystem mtime.
+    Best-effort: a single bad/locked file is skipped, not fatal."""
+    log_dir = ensure_log_dir()
+    cutoff = datetime.now() - timedelta(days=retention_days)
+    for p in log_dir.glob("*.log"):
+        try:
+            m = _LOG_NAME_RE.match(p.name)
+            if m:
+                file_date = datetime.strptime(m.group(1), "%Y%m%d")
+            else:
+                file_date = datetime.fromtimestamp(p.stat().st_mtime)
+            if file_date < cutoff:
+                p.unlink()
+        except Exception:
+            continue
+
+
 # ============================================================
 # Data
 # ============================================================
@@ -239,6 +289,14 @@ class FrameBundle:
     raw_u16: Optional[np.ndarray]        # (H,W) uint16
     temp_c_wo_emi: np.ndarray            # (H,W) float64
     energy_u16: Optional[np.ndarray] = None   # (H,W) uint16, real measured radiometric signal
+    # As-saved derived values (unified .irdata container only): the
+    # radiance/temperature computed at save time with whatever
+    # filter+calibration was active then. Not used for live display (that
+    # always recomputes from energy_u16 via _bundle_view) -- these are for
+    # provenance/inspection, and get refreshed by "Recompute from active
+    # calibration" after loading an old recording with a newer calibration.
+    radiance: Optional[np.ndarray] = None
+    temperature_corrected: Optional[np.ndarray] = None
 
 
 # ============================================================
@@ -699,6 +757,66 @@ class RoiListDialog(QtWidgets.QDialog):
         self.mw._log("ROI list refreshed")
 
 
+class NewFilterDialog(QtWidgets.QDialog):
+    """Define a new physical filter: broadband (existing band-integrated
+    model) or mono/narrowband (single wavelength, Planck-inversion temperature)."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("New filter")
+        form = QtWidgets.QFormLayout(self)
+
+        self.ed_name = QtWidgets.QLineEdit()
+        self.combo_kind = QtWidgets.QComboBox()
+        self.combo_kind.addItems(["broadband", "mono"])
+
+        self.spin_lambda1 = QtWidgets.QDoubleSpinBox()
+        self.spin_lambda1.setRange(0.1, 20.0)
+        self.spin_lambda1.setDecimals(2)
+        self.spin_lambda1.setValue(7.5)
+
+        self.spin_lambda2 = QtWidgets.QDoubleSpinBox()
+        self.spin_lambda2.setRange(0.1, 20.0)
+        self.spin_lambda2.setDecimals(2)
+        self.spin_lambda2.setValue(13.0)
+
+        self.spin_wavelength = QtWidgets.QDoubleSpinBox()
+        self.spin_wavelength.setRange(0.1, 20.0)
+        self.spin_wavelength.setDecimals(3)
+        self.spin_wavelength.setValue(3.9)
+
+        form.addRow("Name", self.ed_name)
+        form.addRow("Kind", self.combo_kind)
+        form.addRow("Band lambda1 (µm)", self.spin_lambda1)
+        form.addRow("Band lambda2 (µm)", self.spin_lambda2)
+        form.addRow("Mono wavelength (µm)", self.spin_wavelength)
+
+        self.combo_kind.currentTextChanged.connect(self._update_enabled)
+        self._update_enabled()
+
+        buttons = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        form.addRow(buttons)
+
+    def _update_enabled(self):
+        mono = self.combo_kind.currentText() == "mono"
+        self.spin_wavelength.setEnabled(mono)
+        self.spin_lambda1.setEnabled(not mono)
+        self.spin_lambda2.setEnabled(not mono)
+
+    def filter_def(self) -> "FilterDef":
+        kind = self.combo_kind.currentText()
+        return FilterDef(
+            name=self.ed_name.text().strip(),
+            kind=kind,
+            lambda1_um=self.spin_lambda1.value(),
+            lambda2_um=self.spin_lambda2.value(),
+            wavelength_um=self.spin_wavelength.value() if kind == "mono" else None,
+        )
+
+
 # ============================================================
 # Main GUI
 # ============================================================
@@ -717,6 +835,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         # state
         self.mode = "Temperature"  # or Radiance
+        self._current_theme = "Light"
         self.palette = "turbo"     # matplotlib cmap name
         self.scale_auto = True
         self.scale_min = 0.0
@@ -728,14 +847,21 @@ class MainWindow(QtWidgets.QMainWindow):
         self.last_bundle: Optional[FrameBundle] = None
         self.roi: Optional[Tuple[int, int, int, int]] = None
         self.roi_list: list[dict] = []                       # saved ROIs: {"name": str, "coords": (x0,y0,x1,y1)}
-        self.rad_cal = None                                  # EnergyRadianceCalibration or None
+        self.calibration_root = app_roaming_dir()             # persisted filters/calibrations live here
+        self._calibration_serial = "unknown"
+        self.filters: list[FilterDef] = [DEFAULT_BROADBAND_FILTER]
+        self.active_filter: FilterDef = DEFAULT_BROADBAND_FILTER
+        self.calibrations: dict[str, EnergyRadianceCalibration] = {}  # keyed by filter name
         self._cal_points: list[tuple[float, float]] = []     # (mean_energy_counts, T_degC)
 
         # build UI
         self._build_menu()
         self._build_ui()
         self._build_hotkeys()
+        self._build_status_indicators()
+        self._reload_filters_for_active_camera()
         self._set_connected(False)
+        self.apply_theme("Light")
 
         self.statusBar().showMessage("Ready")
 
@@ -744,56 +870,97 @@ class MainWindow(QtWidgets.QMainWindow):
     def _build_menu(self):
         mb = self.menuBar()
 
+        # Actions stored on self so they can be reused both in menus and in
+        # the compact toolbar (a QAction can live in several containers at
+        # once and stays in sync).
         file_menu = mb.addMenu("File")
-        act_open = QtGui.QAction("Open .h5...", self)
-        act_save = QtGui.QAction("Save .h5...", self)
-        act_export_avi = QtGui.QAction("Export AVI...", self)
-        act_save_csv_temp = QtGui.QAction("Save CSV (Temp corrected)...", self)
-        act_save_csv_raw = QtGui.QAction("Save CSV (RAW u16)...", self)
-        act_save_csv_wo = QtGui.QAction("Save CSV (Temp woEmi)...", self)
-        act_save_tiff = QtGui.QAction("Save TIFF (single frame)...", self)
+        self.act_open_h5 = QtGui.QAction("Open .h5...", self)
+        self.act_save_h5 = QtGui.QAction("Save .h5...", self)
+        self.act_export_avi = QtGui.QAction("Export AVI...", self)
+        self.act_save_csv_temp = QtGui.QAction("Save CSV (Temp corrected)...", self)
+        self.act_save_csv_raw = QtGui.QAction("Save CSV (RAW u16)...", self)
+        self.act_save_csv_wo = QtGui.QAction("Save CSV (Temp woEmi)...", self)
+        self.act_save_csv_energy = QtGui.QAction("Save CSV (Energy)...", self)
+        self.act_save_tiff = QtGui.QAction("Save TIFF (single frame)...", self)
+        self.act_save_irdata = QtGui.QAction("Save unified dataset (.irdata)...", self)
+        self.act_open_irdata = QtGui.QAction("Open unified dataset (.irdata)...", self)
+        self.act_recompute = QtGui.QAction("Recompute from active calibration", self)
         act_exit = QtGui.QAction("Exit", self)
 
-        file_menu.addAction(act_open)
-        file_menu.addAction(act_save)
+        file_menu.addAction(self.act_open_h5)
+        file_menu.addAction(self.act_save_h5)
         file_menu.addSeparator()
-        file_menu.addAction(act_save_csv_temp)
-        file_menu.addAction(act_save_csv_raw)
-        file_menu.addAction(act_save_csv_wo)
-        file_menu.addAction(act_save_tiff)
+        file_menu.addAction(self.act_open_irdata)
+        file_menu.addAction(self.act_save_irdata)
+        file_menu.addAction(self.act_recompute)
         file_menu.addSeparator()
-        file_menu.addAction(act_export_avi)
+        file_menu.addAction(self.act_save_csv_temp)
+        file_menu.addAction(self.act_save_csv_raw)
+        file_menu.addAction(self.act_save_csv_wo)
+        file_menu.addAction(self.act_save_csv_energy)
+        file_menu.addAction(self.act_save_tiff)
+        file_menu.addSeparator()
+        file_menu.addAction(self.act_export_avi)
         file_menu.addSeparator()
         file_menu.addAction(act_exit)
 
-        act_open.triggered.connect(self.open_h5)
-        act_save.triggered.connect(self.save_h5)
-        act_export_avi.triggered.connect(self.export_avi)
-        act_save_csv_temp.triggered.connect(self.save_csv_temp)
-        act_save_csv_raw.triggered.connect(self.save_csv_raw)
-        act_save_csv_wo.triggered.connect(self.save_csv_temp_wo)
-        act_save_tiff.triggered.connect(self.save_tiff_single)
+        self.act_open_h5.triggered.connect(self.open_h5)
+        self.act_save_h5.triggered.connect(self.save_h5)
+        self.act_open_irdata.triggered.connect(self.open_irdata)
+        self.act_save_irdata.triggered.connect(self.save_irdata)
+        self.act_recompute.triggered.connect(self.recompute_from_active_calibration)
+        self.act_export_avi.triggered.connect(self.export_avi)
+        self.act_save_csv_temp.triggered.connect(self.save_csv_temp)
+        self.act_save_csv_raw.triggered.connect(self.save_csv_raw)
+        self.act_save_csv_wo.triggered.connect(self.save_csv_temp_wo)
+        self.act_save_csv_energy.triggered.connect(self.save_csv_energy)
+        self.act_save_tiff.triggered.connect(self.save_tiff_single)
         act_exit.triggered.connect(self.close)
 
         cam_menu = mb.addMenu("Camera")
-        act_connect = QtGui.QAction("Connect", self)
-        act_disconnect = QtGui.QAction("Disconnect", self)
-        act_capture = QtGui.QAction("Capture", self)
-        act_live = QtGui.QAction("Start/Stop Live", self)
-        act_record = QtGui.QAction("Record toggle", self)
 
-        cam_menu.addAction(act_connect)
-        cam_menu.addAction(act_disconnect)
+        # Instrument selector -- embedded directly in the Camera menu, just
+        # above Connect, replacing the old always-visible sidebar
+        # "Connection" box. Populated from Califiles_SN* folders.
+        instrument_widget = QtWidgets.QWidget()
+        instrument_layout = QtWidgets.QHBoxLayout(instrument_widget)
+        instrument_layout.setContentsMargins(10, 4, 10, 4)
+        instrument_layout.addWidget(QtWidgets.QLabel("Instrument:"))
+        self.combo_serial = QtWidgets.QComboBox()
+        self.combo_serial.setMinimumWidth(140)
+        instrument_layout.addWidget(self.combo_serial)
+        act_instrument = QtWidgets.QWidgetAction(cam_menu)
+        act_instrument.setDefaultWidget(instrument_widget)
+        cam_menu.addAction(act_instrument)
         cam_menu.addSeparator()
-        cam_menu.addAction(act_capture)
-        cam_menu.addAction(act_live)
-        cam_menu.addAction(act_record)
 
-        act_connect.triggered.connect(self.connect_camera)
-        act_disconnect.triggered.connect(self.disconnect_camera)
-        act_capture.triggered.connect(self.capture)
-        act_live.triggered.connect(self.toggle_live)
-        act_record.triggered.connect(self.toggle_record)
+        self.act_connect = QtGui.QAction("Connect", self)
+        self.act_disconnect = QtGui.QAction("Disconnect", self)
+        self.act_capture = QtGui.QAction("Capture", self)
+        self.act_live = QtGui.QAction("Start/Stop Live", self)
+        self.act_record = QtGui.QAction("Record toggle", self)
+
+        cam_menu.addAction(self.act_connect)
+        cam_menu.addAction(self.act_disconnect)
+        cam_menu.addSeparator()
+        cam_menu.addAction(self.act_capture)
+        cam_menu.addAction(self.act_live)
+        cam_menu.addAction(self.act_record)
+
+        self._refresh_camera_list()
+        self.act_connect.triggered.connect(self.connect_camera)
+        self.act_disconnect.triggered.connect(self.disconnect_camera)
+        self.act_capture.triggered.connect(self.capture)
+        self.act_live.triggered.connect(self.toggle_live)
+        self.act_record.triggered.connect(self.toggle_record)
+
+        tools_menu = mb.addMenu("Tools")
+        act_open_emissivity = QtGui.QAction("Emissivity tools...", self)
+        act_open_calibration = QtGui.QAction("Calibration manager...", self)
+        tools_menu.addAction(act_open_emissivity)
+        tools_menu.addAction(act_open_calibration)
+        act_open_emissivity.triggered.connect(self.open_emissivity_dialog)
+        act_open_calibration.triggered.connect(self.open_calibration_manager)
 
         view_menu = mb.addMenu("View")
         act_clear_roi = QtGui.QAction("Clear ROI", self)
@@ -845,6 +1012,12 @@ class MainWindow(QtWidgets.QMainWindow):
         help_menu.addSeparator()
         help_menu.addAction(act_about)
 
+        # QSS border-radius on a QMenu only draws a rounded rect on top of a
+        # still-square top-level window unless it can be truly transparent
+        # outside that rect -- this is what actually clips the corners.
+        for menu in mb.findChildren(QtWidgets.QMenu):
+            menu.setAttribute(QtCore.Qt.WA_TranslucentBackground)
+
     # ---------------- UI ----------------
     def _build_ui(self):
         central = QtWidgets.QWidget()
@@ -880,30 +1053,10 @@ class MainWindow(QtWidgets.QMainWindow):
         right = QtWidgets.QVBoxLayout(right_container)
         root.addWidget(right_scroll, 0, 1, 2, 1)
 
-        # Connection box
-        conn_box = QtWidgets.QGroupBox("Connection")
-        conn_layout = QtWidgets.QGridLayout(conn_box)
-
-        self.combo_serial = QtWidgets.QComboBox()
-        self._refresh_camera_list()
-        self.btn_connect = QtWidgets.QPushButton("Connect")
-        self.btn_disconnect = QtWidgets.QPushButton("Disconnect")
-        self.lamp_connected = QtWidgets.QLabel("Disconnected")
-        self.lamp_connected.setAlignment(QtCore.Qt.AlignCenter)
-        self.lamp_connected.setStyleSheet("background:#cc2222; color:white; font-weight:600; padding:4px; border-radius:6px;")
-        self.lamp_recording = QtWidgets.QLabel("Not Recording")
-        self.lamp_recording.setAlignment(QtCore.Qt.AlignCenter)
-        self.lamp_recording.setStyleSheet("background:#666666; color:white; font-weight:600; padding:4px; border-radius:6px;")
-        conn_layout.addWidget(QtWidgets.QLabel("Camera"), 0, 0)
-        conn_layout.addWidget(self.combo_serial, 0, 1)
-        conn_layout.addWidget(self.btn_connect, 1, 0)
-        conn_layout.addWidget(self.btn_disconnect, 1, 1)
-        conn_layout.addWidget(self.lamp_connected, 2, 0)
-        conn_layout.addWidget(self.lamp_recording, 2, 1)
-        right.addWidget(conn_box)
-
-        self.btn_connect.clicked.connect(self.connect_camera)
-        self.btn_disconnect.clicked.connect(self.disconnect_camera)
+        # Connection is now handled via the Camera menu's instrument
+        # selector + Connect/Disconnect actions (see _build_menu), and
+        # connected/recording status via small status-bar indicators (see
+        # _build_status_indicators) -- no sidebar box for it anymore.
 
         # Parameters
         param_box = QtWidgets.QGroupBox("Parameters")
@@ -926,7 +1079,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.combo_range.setCurrentText("(0, 250)")
 
         self.combo_mode = QtWidgets.QComboBox()
-        self.combo_mode.addItems(["Temperature", "Radiance"])
+        self.combo_mode.addItems(["Temperature", "Radiance", "Energy"])
         self.combo_mode.setCurrentText("Temperature")
 
         # Matplotlib colormaps (working)
@@ -937,11 +1090,16 @@ class MainWindow(QtWidgets.QMainWindow):
         ])
         self.combo_palette.setCurrentText("turbo")
 
+        # Active filter quick-select (full filter management lives in the
+        # Calibration manager dialog -- Tools menu).
+        self.combo_filter = QtWidgets.QComboBox()
+
         form.addRow("Emissivity", self.spin_eps)
         form.addRow("Transmissivity", self.spin_tau)
         form.addRow("Temp range", self.combo_range)
         form.addRow("Mode", self.combo_mode)
         form.addRow("Palette", self.combo_palette)
+        form.addRow("Active filter", self.combo_filter)
         right.addWidget(param_box)
 
         self.spin_eps.valueChanged.connect(self.on_params_changed)
@@ -949,6 +1107,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.combo_mode.currentTextChanged.connect(self.on_mode_changed)
         self.combo_range.currentTextChanged.connect(self.on_range_changed)
         self.combo_palette.currentTextChanged.connect(self.on_palette_changed)
+        self.combo_filter.currentTextChanged.connect(self.on_filter_changed)
 
         # caxis
         scale_box = QtWidgets.QGroupBox("Display scale (caxis)")
@@ -993,6 +1152,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.ed_mean_temp.setReadOnly(True)
         self.ed_mean_rad = QtWidgets.QLineEdit()
         self.ed_mean_rad.setReadOnly(True)
+        self.ed_mean_energy = QtWidgets.QLineEdit()
+        self.ed_mean_energy.setReadOnly(True)
         self.lbl_roi = QtWidgets.QLabel("ROI: none")
         self.btn_clear_roi = QtWidgets.QPushButton("Clear ROI")
         self.btn_clear_roi.clicked.connect(self.clear_roi)
@@ -1003,13 +1164,175 @@ class MainWindow(QtWidgets.QMainWindow):
 
         meas_form.addRow("Mean Temp (°C)", self.ed_mean_temp)
         meas_form.addRow("Mean Radiance", self.ed_mean_rad)
+        meas_form.addRow("Mean Energy (counts)", self.ed_mean_energy)
         meas_form.addRow(self.lbl_roi, self.btn_clear_roi)
         meas_form.addRow(self.btn_add_roi, self.btn_roi_list)
         right.addWidget(meas_box)
 
-        # Emissivity tools
-        emi_box = QtWidgets.QGroupBox("Emissivity tools")
-        emi_layout = QtWidgets.QGridLayout(emi_box)
+        right.addStretch(1)
+
+        self._build_toolbar()
+        self._build_emissivity_dialog()
+        self._build_calibration_dialog()
+
+        self._log("App started")
+        self._log(f"Log file: {self.log_path}")
+
+    def _build_toolbar(self):
+        """Compact icon toolbar replacing the old always-visible Actions box.
+        Live/Capture/Record stay one click away; the many save/open formats
+        collapse into two dropdown icon-buttons."""
+        tb = QtWidgets.QToolBar("Main")
+        tb.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
+        tb.setIconSize(QtCore.QSize(18, 18))
+        self.addToolBar(tb)
+
+        tb.addAction(self.act_live)
+        tb.addAction(self.act_capture)
+        tb.addAction(self.act_record)
+        tb.addSeparator()
+
+        self.tool_btn_save = QtWidgets.QToolButton()
+        self.tool_btn_save.setToolTip("Save...")
+        self.tool_btn_save.setToolButtonStyle(QtCore.Qt.ToolButtonIconOnly)
+        self.tool_btn_save.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+        menu_save = QtWidgets.QMenu(self.tool_btn_save)
+        menu_save.addAction(self.act_save_h5)
+        menu_save.addAction(self.act_save_irdata)
+        menu_save.addSeparator()
+        menu_save.addAction(self.act_save_csv_temp)
+        menu_save.addAction(self.act_save_csv_raw)
+        menu_save.addAction(self.act_save_csv_wo)
+        menu_save.addAction(self.act_save_csv_energy)
+        menu_save.addAction(self.act_save_tiff)
+        menu_save.addSeparator()
+        menu_save.addAction(self.act_export_avi)
+        menu_save.setAttribute(QtCore.Qt.WA_TranslucentBackground)
+        self.tool_btn_save.setMenu(menu_save)
+        tb.addWidget(self.tool_btn_save)
+
+        self.tool_btn_open = QtWidgets.QToolButton()
+        self.tool_btn_open.setToolTip("Open...")
+        self.tool_btn_open.setToolButtonStyle(QtCore.Qt.ToolButtonIconOnly)
+        self.tool_btn_open.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+        menu_open = QtWidgets.QMenu(self.tool_btn_open)
+        menu_open.addAction(self.act_open_h5)
+        menu_open.addAction(self.act_open_irdata)
+        menu_open.setAttribute(QtCore.Qt.WA_TranslucentBackground)
+        self.tool_btn_open.setMenu(menu_open)
+        tb.addWidget(self.tool_btn_open)
+
+        tb.addAction(self.act_recompute)
+        self._refresh_toolbar_icons()
+
+    def _icon_colors(self) -> Tuple[QtGui.QColor, QtGui.QColor]:
+        """(glyph color, record color) for the current theme -- Basel uses
+        anthracite/near-white as the primary icon color per theme (mint is
+        reserved for hover/pressed/selected backgrounds, not resting glyphs),
+        and a theme-specific red shade for the record dot."""
+        dark = getattr(self, "_current_theme", "Light") == "Dark"
+        glyph = QtGui.QColor(TEXT_DARK if dark else TEXT_LIGHT)
+        record = QtGui.QColor(RED_DARK if dark else RED_LIGHT)
+        return glyph, record
+
+    def _refresh_toolbar_icons(self):
+        glyph, record_color = self._icon_colors()
+        self.act_live.setIcon(self._make_icon("play", glyph))
+        self.act_capture.setIcon(self._make_icon("capture", glyph))
+        self.act_record.setIcon(self._make_icon("record", record_color))
+        self.act_recompute.setIcon(self._make_icon("refresh", glyph))
+        self.tool_btn_save.setIcon(self._make_icon("save", glyph))
+        self.tool_btn_open.setIcon(self._make_icon("open", glyph))
+
+    def _make_icon(self, kind: str, color: QtGui.QColor) -> QtGui.QIcon:
+        """Small custom flat vector icons (drawn, not OS stock icons) so the
+        toolbar reads as one consistent set instead of a mix of native
+        chrome. Drawn at 2x the 18px toolbar icon size for crisp
+        downscaling. 'capture' echoes the app mark's ring+dot motif;
+        'refresh' echoes it too via a broken-ring arrow."""
+        S = 32
+        pix = QtGui.QPixmap(S, S)
+        pix.fill(QtCore.Qt.transparent)
+        p = QtGui.QPainter(pix)
+        p.setRenderHint(QtGui.QPainter.Antialiasing)
+        accent = color
+
+        if kind == "record":
+            p.setBrush(accent)
+            p.setPen(QtCore.Qt.NoPen)
+            p.drawEllipse(2, 2, S - 4, S - 4)
+
+        elif kind == "play":
+            p.setBrush(accent)
+            p.setPen(QtCore.Qt.NoPen)
+            tri = QtGui.QPolygonF([
+                QtCore.QPointF(S * 0.28, S * 0.18),
+                QtCore.QPointF(S * 0.28, S * 0.82),
+                QtCore.QPointF(S * 0.82, S * 0.5),
+            ])
+            p.drawPolygon(tri)
+
+        elif kind == "capture":
+            pen = QtGui.QPen(accent, S * 0.11)
+            pen.setCapStyle(QtCore.Qt.RoundCap)
+            p.setPen(pen)
+            p.setBrush(QtCore.Qt.NoBrush)
+            m = S * 0.16
+            p.drawEllipse(QtCore.QRectF(m, m, S - 2 * m, S - 2 * m))
+            p.setPen(QtCore.Qt.NoPen)
+            p.setBrush(accent)
+            r = S * 0.16
+            p.drawEllipse(QtCore.QPointF(S / 2, S / 2), r, r)
+
+        elif kind == "save":
+            pen = QtGui.QPen(accent, S * 0.11)
+            pen.setCapStyle(QtCore.Qt.RoundCap)
+            pen.setJoinStyle(QtCore.Qt.RoundJoin)
+            p.setPen(pen)
+            p.drawLine(QtCore.QPointF(S * 0.5, S * 0.16), QtCore.QPointF(S * 0.5, S * 0.6))
+            arrow = QtGui.QPolygonF([
+                QtCore.QPointF(S * 0.32, S * 0.42),
+                QtCore.QPointF(S * 0.5, S * 0.62),
+                QtCore.QPointF(S * 0.68, S * 0.42),
+            ])
+            p.drawPolyline(arrow)
+            p.drawLine(QtCore.QPointF(S * 0.22, S * 0.82), QtCore.QPointF(S * 0.78, S * 0.82))
+
+        elif kind == "open":
+            p.setPen(QtCore.Qt.NoPen)
+            p.setBrush(accent)
+            tab = QtGui.QPainterPath()
+            tab.addRoundedRect(QtCore.QRectF(S * 0.14, S * 0.24, S * 0.32, S * 0.14), 2, 2)
+            body = QtGui.QPainterPath()
+            body.addRoundedRect(QtCore.QRectF(S * 0.14, S * 0.36, S * 0.72, S * 0.44), 4, 4)
+            p.drawPath(tab.united(body))
+
+        elif kind == "refresh":
+            pen = QtGui.QPen(accent, S * 0.11)
+            pen.setCapStyle(QtCore.Qt.RoundCap)
+            p.setPen(pen)
+            p.setBrush(QtCore.Qt.NoBrush)
+            rect = QtCore.QRectF(S * 0.18, S * 0.18, S * 0.64, S * 0.64)
+            p.drawArc(rect, 40 * 16, 260 * 16)
+            p.setPen(QtCore.Qt.NoPen)
+            p.setBrush(accent)
+            head = QtGui.QPolygonF([
+                QtCore.QPointF(S * 0.80, S * 0.16),
+                QtCore.QPointF(S * 0.94, S * 0.30),
+                QtCore.QPointF(S * 0.74, S * 0.36),
+            ])
+            p.drawPolygon(head)
+
+        p.end()
+        return QtGui.QIcon(pix)
+
+    def _build_emissivity_dialog(self):
+        """Emissivity tools, moved out of the sidebar into a non-modal popup
+        (Tools menu) -- non-modal so the live image/ROI stay usable while
+        it's open."""
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle("Emissivity tools")
+        emi_layout = QtWidgets.QGridLayout(dlg)
 
         self.spin_tc = QtWidgets.QDoubleSpinBox()
         self.spin_tc.setRange(-50.0, 2000.0)
@@ -1025,6 +1348,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.spin_bb_rad.setDecimals(6)
         self.spin_bb_rad.setValue(0.0)
 
+        self.spin_bb_source_T = QtWidgets.QDoubleSpinBox()
+        self.spin_bb_source_T.setRange(-50.0, 2000.0)
+        self.spin_bb_source_T.setValue(25.0)
+        self.spin_bb_source_T.setDecimals(1)
+        self.btn_bb_from_T = QtWidgets.QPushButton("Fill BB radiance from T (active filter)")
+
         self.btn_bb = QtWidgets.QPushButton("Compute emissivity (Blackbody radiance input)")
         self.ed_emi_bb = QtWidgets.QLineEdit()
         self.ed_emi_bb.setReadOnly(True)
@@ -1034,19 +1363,34 @@ class MainWindow(QtWidgets.QMainWindow):
         emi_layout.addWidget(self.btn_planck, 1, 0, 1, 2)
         emi_layout.addWidget(QtWidgets.QLabel("ε (Planck):"), 2, 0)
         emi_layout.addWidget(self.ed_emi_planck, 2, 1)
-        emi_layout.addWidget(QtWidgets.QLabel("BB radiance:"), 3, 0)
-        emi_layout.addWidget(self.spin_bb_rad, 3, 1)
-        emi_layout.addWidget(self.btn_bb, 4, 0, 1, 2)
-        emi_layout.addWidget(QtWidgets.QLabel("ε (BB):"), 5, 0)
-        emi_layout.addWidget(self.ed_emi_bb, 5, 1)
+        emi_layout.addWidget(QtWidgets.QLabel("BB source Temp (°C):"), 3, 0)
+        emi_layout.addWidget(self.spin_bb_source_T, 3, 1)
+        emi_layout.addWidget(self.btn_bb_from_T, 4, 0, 1, 2)
+        emi_layout.addWidget(QtWidgets.QLabel("BB radiance:"), 5, 0)
+        emi_layout.addWidget(self.spin_bb_rad, 5, 1)
+        emi_layout.addWidget(self.btn_bb, 6, 0, 1, 2)
+        emi_layout.addWidget(QtWidgets.QLabel("ε (BB):"), 7, 0)
+        emi_layout.addWidget(self.ed_emi_bb, 7, 1)
 
         self.btn_planck.clicked.connect(self.compute_emissivity_planck)
+        self.btn_bb_from_T.clicked.connect(self.fill_bb_radiance_from_temp)
         self.btn_bb.clicked.connect(self.compute_emissivity_bb)
-        right.addWidget(emi_box)
 
-        # Radiance calibration (energy buffer -> absolute radiance)
-        cal_box = QtWidgets.QGroupBox("Radiance calibration (energy to W/m2/sr)")
-        cal_layout = QtWidgets.QGridLayout(cal_box)
+        self.dlg_emissivity = dlg
+
+    def _build_calibration_dialog(self):
+        """Filter/calibration management, moved out of the sidebar into a
+        non-modal popup (Tools menu). The active-filter quick-select stays
+        inline in Parameters -- this dialog is only for creating filters and
+        building/clearing their calibration."""
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle("Calibration manager")
+        cal_layout = QtWidgets.QGridLayout(dlg)
+
+        self.lbl_calibrating_filter = QtWidgets.QLabel("Calibrating: -")
+        self.lbl_calibrating_filter.setWordWrap(True)
+        self.btn_new_filter = QtWidgets.QPushButton("New filter...")
+        self.btn_delete_filter = QtWidgets.QPushButton("Delete filter")
 
         self.spin_cal_T = QtWidgets.QDoubleSpinBox()
         self.spin_cal_T.setRange(-50.0, 2000.0)
@@ -1060,72 +1404,34 @@ class MainWindow(QtWidgets.QMainWindow):
         self.lbl_cal_status = QtWidgets.QLabel("Not calibrated (radiance = fallback)")
         self.lbl_cal_status.setWordWrap(True)
 
-        cal_layout.addWidget(QtWidgets.QLabel("BB Temp (degC):"), 0, 0)
-        cal_layout.addWidget(self.spin_cal_T, 0, 1)
-        cal_layout.addWidget(self.btn_cal_grab, 1, 0, 1, 2)
-        cal_layout.addWidget(self.lbl_cal_pts, 2, 0)
-        cal_layout.addWidget(self.btn_cal_clear, 2, 1)
-        cal_layout.addWidget(self.btn_cal_build, 3, 0, 1, 2)
-        cal_layout.addWidget(self.lbl_cal_status, 4, 0, 1, 2)
+        cal_layout.addWidget(self.lbl_calibrating_filter, 0, 0, 1, 2)
+        cal_layout.addWidget(self.btn_new_filter, 1, 0)
+        cal_layout.addWidget(self.btn_delete_filter, 1, 1)
+        cal_layout.addWidget(QtWidgets.QLabel("BB Temp (degC):"), 2, 0)
+        cal_layout.addWidget(self.spin_cal_T, 2, 1)
+        cal_layout.addWidget(self.btn_cal_grab, 3, 0, 1, 2)
+        cal_layout.addWidget(self.lbl_cal_pts, 4, 0)
+        cal_layout.addWidget(self.btn_cal_clear, 4, 1)
+        cal_layout.addWidget(self.btn_cal_build, 5, 0, 1, 2)
+        cal_layout.addWidget(self.lbl_cal_status, 6, 0, 1, 2)
 
+        self.btn_new_filter.clicked.connect(self.open_new_filter_dialog)
+        self.btn_delete_filter.clicked.connect(self.delete_active_filter)
         self.btn_cal_grab.clicked.connect(self.cal_grab_reference)
         self.btn_cal_build.clicked.connect(self.cal_build)
         self.btn_cal_clear.clicked.connect(self.cal_clear)
-        right.addWidget(cal_box)
 
-        # Actions
-        act_box = QtWidgets.QGroupBox("Actions")
-        act_layout = QtWidgets.QGridLayout(act_box)
+        self.dlg_calibration = dlg
 
-        self.btn_live = QtWidgets.QPushButton("Start Live")
-        self.btn_capture = QtWidgets.QPushButton("Capture")
-        self.btn_record = QtWidgets.QPushButton("Record (toggle)")
-        self.btn_save = QtWidgets.QPushButton("Save .h5")
-        self.btn_open = QtWidgets.QPushButton("Open .h5")
-        self.btn_export = QtWidgets.QPushButton("Export AVI")
-        self.btn_tiff = QtWidgets.QPushButton("Save TIFF (single frame)")
+    def open_emissivity_dialog(self):
+        self.dlg_emissivity.show()
+        self.dlg_emissivity.raise_()
+        self.dlg_emissivity.activateWindow()
 
-        self.btn_csv_temp = QtWidgets.QPushButton("Save CSV (Temp corrected)")
-        self.btn_csv_raw = QtWidgets.QPushButton("Save CSV (RAW u16)")
-        self.btn_csv_wo = QtWidgets.QPushButton("Save CSV (Temp woEmi)")
-
-        act_layout.addWidget(self.btn_live, 0, 0, 1, 2)
-        act_layout.addWidget(self.btn_capture, 1, 0)
-        act_layout.addWidget(self.btn_record, 1, 1)
-        act_layout.addWidget(self.btn_save, 2, 0)
-        act_layout.addWidget(self.btn_open, 2, 1)
-        act_layout.addWidget(self.btn_export, 3, 0, 1, 2)
-        act_layout.addWidget(self.btn_tiff, 4, 0, 1, 2)
-        act_layout.addWidget(self.btn_csv_temp, 5, 0, 1, 2)
-        act_layout.addWidget(self.btn_csv_raw, 6, 0, 1, 2)
-        act_layout.addWidget(self.btn_csv_wo, 7, 0, 1, 2)
-
-        self.btn_live.clicked.connect(self.toggle_live)
-        self.btn_capture.clicked.connect(self.capture)
-        self.btn_record.clicked.connect(self.toggle_record)
-        self.btn_save.clicked.connect(self.save_h5)
-        self.btn_open.clicked.connect(self.open_h5)
-        self.btn_export.clicked.connect(self.export_avi)
-        self.btn_tiff.clicked.connect(self.save_tiff_single)
-        self.btn_csv_temp.clicked.connect(self.save_csv_temp)
-        self.btn_csv_raw.clicked.connect(self.save_csv_raw)
-        self.btn_csv_wo.clicked.connect(self.save_csv_temp_wo)
-
-        right.addWidget(act_box)
-
-        # Log
-        log_box = QtWidgets.QGroupBox("Log")
-        log_layout = QtWidgets.QVBoxLayout(log_box)
-        self.log = QtWidgets.QTextEdit()
-        self.log.setReadOnly(True)
-        self.log.setMinimumHeight(160)
-        log_layout.addWidget(self.log)
-        right.addWidget(log_box)
-
-        right.addStretch(1)
-
-        self._log("App started")
-        self._log(f"Log file: {self.log_path}")
+    def open_calibration_manager(self):
+        self.dlg_calibration.show()
+        self.dlg_calibration.raise_()
+        self.dlg_calibration.activateWindow()
 
     def _build_hotkeys(self):
         QtGui.QShortcut(QtGui.QKeySequence("Ctrl+K"), self, activated=self.connect_camera)
@@ -1144,7 +1450,6 @@ class MainWindow(QtWidgets.QMainWindow):
     # ---------------- core helpers ----------------
     def _log(self, msg: str):
         line = f"[{_ts()}] {msg}"
-        self.log.append(line)
         self.statusBar().showMessage(msg, 4000)
 
         try:
@@ -1153,25 +1458,44 @@ class MainWindow(QtWidgets.QMainWindow):
         except Exception:
             pass
 
+    def _build_status_indicators(self):
+        """Small permanent connected/recording indicators in the status bar,
+        replacing the old always-visible sidebar lamps."""
+        self.lamp_connected = QtWidgets.QLabel("Disconnected")
+        self.lamp_recording = QtWidgets.QLabel("Not Recording")
+        for lamp in (self.lamp_connected, self.lamp_recording):
+            lamp.setAlignment(QtCore.Qt.AlignCenter)
+            lamp.setMinimumWidth(90)
+        self._set_lamp(self.lamp_connected, "Disconnected", "#cc2222")
+        self._set_lamp(self.lamp_recording, "Not Recording", "#666666")
+        self.statusBar().addPermanentWidget(self.lamp_recording)
+        self.statusBar().addPermanentWidget(self.lamp_connected)
+
+    def _set_lamp(self, lamp: QtWidgets.QLabel, text: str, color: str, dark_text: bool = False):
+        text_color = "black" if dark_text else "white"
+        weight = 700 if dark_text else 600
+        lamp.setText(text)
+        lamp.setStyleSheet(
+            f"background:{color}; color:{text_color}; font-weight:{weight}; "
+            f"font-size: 11px; padding:2px 8px; border-radius:6px;"
+        )
+
     def _set_connected(self, ok: bool):
         self.combo_serial.setEnabled(not ok)
-        self.btn_connect.setEnabled(not ok)
-        self.btn_disconnect.setEnabled(ok)
-        self.btn_live.setEnabled(ok)
-        self.btn_capture.setEnabled(ok)
-        self.btn_record.setEnabled(ok)
+        self.act_connect.setEnabled(not ok)
+        self.act_disconnect.setEnabled(ok)
+        self.act_live.setEnabled(ok)
+        self.act_capture.setEnabled(ok)
+        self.act_record.setEnabled(ok)
         self.combo_range.setEnabled(ok)
         self.spin_eps.setEnabled(ok)
         self.spin_tau.setEnabled(ok)
 
         if ok:
-            self.lamp_connected.setText("Connected")
-            self.lamp_connected.setStyleSheet("background:#00cc44; color:white; font-weight:600; padding:4px; border-radius:6px;")
+            self._set_lamp(self.lamp_connected, "Connected", "#00cc44")
         else:
-            self.lamp_connected.setText("Disconnected")
-            self.lamp_connected.setStyleSheet("background:#cc2222; color:white; font-weight:600; padding:4px; border-radius:6px;")
-            self.lamp_recording.setText("Not Recording")
-            self.lamp_recording.setStyleSheet("background:#666666; color:white; font-weight:600; padding:4px; border-radius:6px;")
+            self._set_lamp(self.lamp_connected, "Disconnected", "#cc2222")
+            self._set_lamp(self.lamp_recording, "Not Recording", "#666666")
 
     def _roi_slice(self, arr: np.ndarray, roi: Optional[Tuple[int, int, int, int]] = None) -> np.ndarray:
         roi = self.roi if roi is None else roi
@@ -1184,23 +1508,53 @@ class MainWindow(QtWidgets.QMainWindow):
         eps = float(self.cam.emissivity)
         tau = float(self.cam.transmission)
 
-        T_k = bundle.temp_c_wo_emi + 273.15
-        corr = (eps * tau) ** 0.25
-        temp_c = (T_k / corr) - 273.15
-
         energy = getattr(bundle, "energy_u16", None)
-        cal = getattr(self, "rad_cal", None)
-        #if energy is not None and cal is not None and getattr(cal, "valid", False):
-            # REAL measured in-band radiance from the camera energy buffer
-            #rad = cal.apply(energy) / tau
-#        else:
-#            # Fallback: radiance derived from temperature (Stefan-Boltzmann)
-#            rad = (SIGMA * (T_k ** 4)) / tau
-        rad = energy
+        cal = self.calibrations.get(self.active_filter.name)
+        cal_ok = energy is not None and cal is not None and getattr(cal, "valid", False)
+
+        if cal_ok:
+            # REAL measured radiance from the camera energy buffer: band
+            # radiance [W/m^2/sr] for a broadband filter, spectral radiance
+            # [W/m^3/sr] for a mono filter.
+            rad = cal.apply(energy) / tau
+        else:
+            T_k_sdk = bundle.temp_c_wo_emi + 273.15
+            # Fallback: radiance derived from the SDK's own broadband
+            # temperature channel (Stefan-Boltzmann). Only physically
+            # meaningful for the broadband case -- mono filters need a real
+            # calibration to report anything.
+            rad = (SIGMA * (T_k_sdk ** 4)) / tau
+
+        if self.active_filter.kind == "mono" and cal_ok:
+            # Mono/narrowband filter: invert Planck's law at the filter's
+            # wavelength directly from the calibrated spectral radiance. The
+            # SDK's own broadband thermal channel doesn't apply once a mono
+            # filter changes what light reaches the detector.
+            L_bb_equiv = cal.apply(energy) / (eps * tau)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                T_k = invert_planck_mono(L_bb_equiv, self.active_filter.wavelength_m)
+            temp_c = T_k - 273.15
+        else:
+            T_k = bundle.temp_c_wo_emi + 273.15
+            corr = (eps * tau) ** 0.25
+            temp_c = (T_k / corr) - 273.15
+
         return temp_c, rad
 
     def _current_bundle(self) -> Optional[FrameBundle]:
         return self.frames[self.current_index] if self.frames else self.last_bundle
+
+    def _mode_image(self, bundle: FrameBundle, temp_c: np.ndarray, rad: np.ndarray) -> np.ndarray:
+        """Pick the array to display/export for the current mode."""
+        if self.mode == "Temperature":
+            return temp_c
+        if self.mode == "Energy":
+            energy = getattr(bundle, "energy_u16", None)
+            return energy.astype(np.float64) if energy is not None else np.full_like(temp_c, np.nan)
+        return rad
+
+    def _mode_label(self) -> str:
+        return {"Temperature": "°C", "Energy": "Energy (counts)"}.get(self.mode, "Radiance")
 
     # ---------------- Cursor readout ----------------
     def on_cursor_value(self, info: dict):
@@ -1266,7 +1620,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self._log("Freeze scale: no data")
             return
         temp_c, rad = self._bundle_view(bundle)
-        img = temp_c if self.mode == "Temperature" else rad
+        img = self._mode_image(bundle, temp_c, rad)
         vmin = float(np.nanmin(img))
         vmax = float(np.nanmax(img))
         if vmax <= vmin:
@@ -1277,7 +1631,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.on_scale_changed()
 
     def open_manual(self):
-        webbrowser.open(MANUAL_URL)
+        if MANUAL_PDF_PATH.exists():
+            QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(MANUAL_PDF_PATH)))
+        elif MANUAL_MD_PATH.exists():
+            QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(MANUAL_MD_PATH)))
+        else:
+            webbrowser.open(MANUAL_FALLBACK_URL)
 
     def open_log_folder(self):
         d = ensure_log_dir()
@@ -1304,7 +1663,7 @@ class MainWindow(QtWidgets.QMainWindow):
     # ---------------- display ----------------
     def _show_bundle(self, bundle: FrameBundle):
         temp_c, rad = self._bundle_view(bundle)
-        img = temp_c if self.mode == "Temperature" else rad
+        img = self._mode_image(bundle, temp_c, rad)
         raw = bundle.raw_u16
 
         if self.scale_auto:
@@ -1316,7 +1675,7 @@ class MainWindow(QtWidgets.QMainWindow):
             vmin = float(self.scale_min)
             vmax = float(self.scale_max)
 
-        label = "°C" if self.mode == "Temperature" else "Radiance"
+        label = self._mode_label()
         self.img_widget.set_image(img, raw, label=label, vmin=vmin, vmax=vmax, cmap=self.palette)
 
     def _update_measurements(self, bundle: FrameBundle):
@@ -1325,6 +1684,12 @@ class MainWindow(QtWidgets.QMainWindow):
         mean_r = float(np.nanmean(self._roi_slice(rad)))
         self.ed_mean_temp.setText(f"{mean_t:.2f}")
         self.ed_mean_rad.setText(f"{mean_r:.6e}")
+        energy = getattr(bundle, "energy_u16", None)
+        if energy is not None:
+            mean_e = float(np.nanmean(self._roi_slice(energy.astype(np.float64))))
+            self.ed_mean_energy.setText(f"{mean_e:.1f}")
+        else:
+            self.ed_mean_energy.setText("n/a")
 
     def refresh_display(self):
         bundle = self._current_bundle()
@@ -1356,6 +1721,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 QtWidgets.QMessageBox.critical(self, "Camera selection error", str(e))
                 self._log(f"Camera selection error: {e}")
                 return
+        self._reload_filters_for_active_camera()
         try:
             self.cam.connect()
             self.cam.set_temperature_range(*DEFAULT_T_RANGE)
@@ -1417,18 +1783,17 @@ class MainWindow(QtWidgets.QMainWindow):
             self._log("Cannot start live: not connected")
             return
         self.live_enabled = True
-        self.btn_live.setText("Stop Live")
+        self.act_live.setText("Stop Live")
         self.timer.start(int(1000 / DEFAULT_FPS))
         self._log("Live started")
 
     def stop_live(self):
         self.live_enabled = False
-        self.btn_live.setText("Start Live")
+        self.act_live.setText("Start Live")
         self.timer.stop()
         if self.recording:
             self.recording = False
-            self.lamp_recording.setText("Not Recording")
-            self.lamp_recording.setStyleSheet("background:#666666; color:white; font-weight:600; padding:4px; border-radius:6px;")
+            self._set_lamp(self.lamp_recording, "Not Recording", "#666666")
         self._log("Live stopped")
 
     def on_tick(self):
@@ -1480,16 +1845,96 @@ class MainWindow(QtWidgets.QMainWindow):
             self.frames = []
             self.slider.setValue(0)
             self.slider.setMaximum(0)
-            self.lamp_recording.setText("Recording")
-            self.lamp_recording.setStyleSheet("background:#ffaa00; color:black; font-weight:700; padding:4px; border-radius:6px;")
+            self._set_lamp(self.lamp_recording, "Recording", "#ffaa00", dark_text=True)
             self._log("Recording ON")
         else:
-            self.lamp_recording.setText("Not Recording")
-            self.lamp_recording.setStyleSheet("background:#666666; color:white; font-weight:600; padding:4px; border-radius:6px;")
+            self._set_lamp(self.lamp_recording, "Not Recording", "#666666")
             self._log(f"Recording OFF ({len(self.frames)} frames)")
 
     def on_slider(self, idx: int):
         self.current_index = idx
+        self.refresh_display()
+
+    # ---------------- filters ----------------
+    def _reload_filters_for_active_camera(self):
+        """(Re)load persisted filters/calibrations for whichever camera
+        serial is currently selected in generic.xml."""
+        serial = get_active_camera_serial() or "unknown"
+        self._calibration_serial = serial
+        loaded = calibration_store.load_filters(self.calibration_root, serial)
+        self.filters = loaded if loaded else [DEFAULT_BROADBAND_FILTER]
+        names = [f.name for f in self.filters]
+        if self.active_filter.name not in names:
+            self.active_filter = self.filters[0]
+        self.calibrations = {}
+        for f in self.filters:
+            cal = calibration_store.load_calibration(self.calibration_root, serial, f.name)
+            if cal is not None:
+                self.calibrations[f.name] = cal
+        self._refresh_filter_combo()
+
+    def _refresh_filter_combo(self):
+        self.combo_filter.blockSignals(True)
+        self.combo_filter.clear()
+        self.combo_filter.addItems([f.name for f in self.filters])
+        if self.active_filter.name in [f.name for f in self.filters]:
+            self.combo_filter.setCurrentText(self.active_filter.name)
+        self.combo_filter.blockSignals(False)
+        self._update_cal_status_label()
+
+    def on_filter_changed(self, name: str):
+        for f in self.filters:
+            if f.name == name:
+                self.active_filter = f
+                break
+        self._cal_points = []
+        self.lbl_cal_pts.setText("Points: 0")
+        self._update_cal_status_label()
+        self._log(f"Active filter: {self.active_filter.describe()}")
+        self.refresh_display()
+
+    def _update_cal_status_label(self):
+        self.lbl_calibrating_filter.setText(f"Calibrating: {self.active_filter.describe()}")
+        cal = self.calibrations.get(self.active_filter.name)
+        if cal is not None and getattr(cal, "valid", False):
+            self.lbl_cal_status.setText(
+                f"Calibrated ({cal.energy_counts.size} pts): linear R2={cal.r2_linear:.5f}")
+        else:
+            self.lbl_cal_status.setText("Not calibrated (radiance = fallback)")
+
+    def open_new_filter_dialog(self):
+        dlg = NewFilterDialog(self)
+        if dlg.exec() != QtWidgets.QDialog.Accepted:
+            return
+        filt = dlg.filter_def()
+        if not filt.name:
+            QtWidgets.QMessageBox.warning(self, "Invalid filter", "Filter name cannot be empty.")
+            return
+        if filt.name in [f.name for f in self.filters]:
+            QtWidgets.QMessageBox.warning(self, "Duplicate filter", "A filter with this name already exists.")
+            return
+        if filt.kind == "mono" and (filt.wavelength_um is None or filt.wavelength_um <= 0):
+            QtWidgets.QMessageBox.warning(self, "Invalid filter", "Mono filters need a positive wavelength.")
+            return
+        self.filters.append(filt)
+        calibration_store.save_filter(self.calibration_root, self._calibration_serial, filt)
+        self.active_filter = filt
+        self._refresh_filter_combo()
+        self._log(f"Added filter: {filt.describe()}")
+
+    def delete_active_filter(self):
+        if self.active_filter.name == DEFAULT_BROADBAND_FILTER.name:
+            QtWidgets.QMessageBox.information(
+                self, "Cannot delete", "The default Broadband filter cannot be deleted.")
+            return
+        calibration_store.delete_filter(self.calibration_root, self._calibration_serial, self.active_filter.name)
+        self.filters = [f for f in self.filters if f.name != self.active_filter.name]
+        self.calibrations.pop(self.active_filter.name, None)
+        if not self.filters:
+            self.filters = [DEFAULT_BROADBAND_FILTER]
+        self.active_filter = self.filters[0]
+        self._refresh_filter_combo()
+        self._log("Filter deleted")
         self.refresh_display()
 
     # ---------------- radiance calibration ----------------
@@ -1511,14 +1956,14 @@ class MainWindow(QtWidgets.QMainWindow):
         T = float(self.spin_cal_T.value())
         self._cal_points.append((counts, T))
         self.lbl_cal_pts.setText(f"Points: {len(self._cal_points)}")
-        self._log(f"Calibration point: T={T:.1f} C  mean energy={counts:.1f} counts")
+        self._log(f"Calibration point [{self.active_filter.name}]: T={T:.1f} C  mean energy={counts:.1f} counts")
 
     def cal_clear(self):
         self._cal_points = []
-        self.rad_cal = None
+        self.calibrations.pop(self.active_filter.name, None)
         self.lbl_cal_pts.setText("Points: 0")
-        self.lbl_cal_status.setText("Not calibrated (radiance = fallback)")
-        self._log("Calibration cleared")
+        self._update_cal_status_label()
+        self._log(f"Calibration cleared [{self.active_filter.name}]")
         self.refresh_display()
 
     def cal_build(self):
@@ -1535,40 +1980,62 @@ class MainWindow(QtWidgets.QMainWindow):
         counts = [c for c, _ in self._cal_points]
         temps = [t for _, t in self._cal_points]
         try:
-            self.rad_cal = EnergyRadianceCalibration.from_references(counts, temps)
+            cal = EnergyRadianceCalibration.from_references(
+                counts, temps, filter_def=self.active_filter)
         except Exception as e:
             QtWidgets.QMessageBox.critical(self, "Calibration error", str(e))
             self._log(f"Calibration error: {e}")
             return
-        self.lbl_cal_status.setText(
-            f"Calibrated ({len(self._cal_points)} pts): linear R2={self.rad_cal.r2_linear:.5f}")
-        for ln in self.rad_cal.report().splitlines():
+        self.calibrations[self.active_filter.name] = cal
+        calibration_store.save_calibration(
+            self.calibration_root, self._calibration_serial, self.active_filter.name, cal)
+        self._update_cal_status_label()
+        for ln in cal.report().splitlines():
             self._log(ln)
         self.refresh_display()
 
     # ---------------- emissivity tools ----------------
     def _emissivity_tc(self, bundle: FrameBundle, roi: Optional[Tuple[int, int, int, int]]) -> float:
-        """Emissivity from a reference (thermocouple) temperature.
+        """Emissivity from a reference (thermocouple) temperature, using
+        whichever radiance the *active filter* actually measures:
 
-        The camera's own thermal channel (`temp_c_wo_emi`) is always reported
-        at emissivity=1, i.e. it's the apparent blackbody temperature whose
-        in-band Planck radiance equals whatever the detector actually received:
-            L_detected = PlanckBand(T_cam_eps1)
+        - broadband filter (unchanged): the camera's own thermal channel
+          (`temp_c_wo_emi`) is always reported at emissivity=1, i.e. it's the
+          apparent blackbody temperature whose in-band Planck radiance
+          equals whatever the detector actually received:
+              L_detected = PlanckBand(T_cam_eps1)
+          Both sides use the *same* band integral, so detector-specific
+          calibration constants cancel out -- no energy bridge/calibration
+          needed.
+        - mono filter: there is no broadband channel equivalent once a
+          filter narrows the band, so the calibrated energy buffer itself
+          IS the detected spectral radiance -- used directly.
+
         The real object, at its true temperature T_true (thermocouple) and
         true emissivity eps, emits (tau=1, no reflected background):
-            L_object = eps * PlanckBand(T_true)
-        Since L_detected == L_object:
-            eps = PlanckBand(T_cam_eps1) / PlanckBand(T_true)
-        Both sides use the *same* band integral, so detector-specific
-        calibration constants cancel out -- no energy bridge/calibration needed.
+            L_object = eps * Ref(T_true)
+        Since L_detected == L_object: eps = L_detected / Ref(T_true)
         """
         T_true = float(self.spin_tc.value()) + 273.15
-        T_cam_eps1 = float(np.nanmean(self._roi_slice(bundle.temp_c_wo_emi, roi))) + 273.15
-        L_cam = planck_integrated_radiance_75_14um(T_cam_eps1)
-        L_true = planck_integrated_radiance_75_14um(T_true)
+        L_true = self.active_filter.reference_radiance(T_true)
+
+        if self.active_filter.kind == "mono":
+            energy = getattr(bundle, "energy_u16", None)
+            cal = self.calibrations.get(self.active_filter.name)
+            if energy is None or cal is None or not getattr(cal, "valid", False):
+                return float("nan")
+            L_cam = float(np.nanmean(self._roi_slice(cal.apply(energy), roi)))
+        else:
+            T_cam_eps1 = float(np.nanmean(self._roi_slice(bundle.temp_c_wo_emi, roi))) + 273.15
+            L_cam = self.active_filter.reference_radiance(T_cam_eps1)
+
         return L_cam / L_true if L_true > 0 else float("nan")
 
     def _emissivity_bb(self, bundle: FrameBundle, roi: Optional[Tuple[int, int, int, int]]) -> float:
+        """Emissivity from a known blackbody reference radiance (band
+        radiance for a broadband filter, spectral radiance for a mono
+        filter -- see `fill_bb_radiance_from_temp` to compute it from a BB
+        source temperature using the active filter's physics)."""
         bb = float(self.spin_bb_rad.value())
         if bb <= 0:
             return float("nan")
@@ -1578,7 +2045,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _emissivity_for_roi(self, bundle: FrameBundle, roi: Optional[Tuple[int, int, int, int]]) -> Tuple[float, str]:
         """Auto-pick the calculation method from the current display mode:
-        Temperature mode -> thermocouple/Planck, Radiance mode -> blackbody radiance."""
+        Temperature mode -> thermocouple/Planck, Radiance/Energy mode -> blackbody radiance."""
         if self.mode == "Temperature":
             return self._emissivity_tc(bundle, roi), "TC/Planck"
         return self._emissivity_bb(bundle, roi), "BB radiance"
@@ -1604,6 +2071,17 @@ class MainWindow(QtWidgets.QMainWindow):
         self.ed_emi_bb.setText(f"{eps:.6f}")
         self._log(f"BB emissivity: {eps:.6f}")
 
+    def fill_bb_radiance_from_temp(self):
+        """Compute the reference radiance of a blackbody at the entered
+        source temperature, using the active filter's physics (band
+        radiance for broadband, spectral radiance for mono), and fill it
+        into the BB radiance field for `compute_emissivity_bb`."""
+        T = float(self.spin_bb_source_T.value()) + 273.15
+        rad = self.active_filter.reference_radiance(T)
+        self.spin_bb_rad.setValue(rad)
+        self._log(f"BB radiance @ T={self.spin_bb_source_T.value():.1f}C "
+                 f"[{self.active_filter.name}] = {rad:.6e}")
+
     # ---------------- saving CSV ----------------
     def save_csv_raw(self):
         bundle = self._current_bundle()
@@ -1615,6 +2093,18 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         np.savetxt(path, bundle.raw_u16.astype(np.uint16), delimiter=",", fmt="%d")
         self._log(f"Saved RAW CSV: {os.path.basename(path)}")
+
+    def save_csv_energy(self):
+        bundle = self._current_bundle()
+        energy = getattr(bundle, "energy_u16", None) if bundle is not None else None
+        if energy is None:
+            self._log("Save Energy CSV: no energy data (need the energy bridge)")
+            return
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Save Energy uint16 CSV", "energy_u16.csv", "CSV (*.csv)")
+        if not path:
+            return
+        np.savetxt(path, energy.astype(np.uint16), delimiter=",", fmt="%d")
+        self._log(f"Saved Energy CSV: {os.path.basename(path)}")
 
     def save_csv_temp_wo(self):
         bundle = self._current_bundle()
@@ -1647,7 +2137,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return
 
         temp_c, rad = self._bundle_view(bundle)
-        img = temp_c if self.mode == "Temperature" else rad
+        img = self._mode_image(bundle, temp_c, rad)
 
         path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Save TIFF", "frame.tiff", "TIFF (*.tif *.tiff)")
         if not path:
@@ -1761,6 +2251,173 @@ class MainWindow(QtWidgets.QMainWindow):
             QtWidgets.QMessageBox.critical(self, "Open error", str(e))
             self._log(f"Open error: {e}")
 
+    # ---------------- unified dataset (.irdata): energy + radiance + temperature + calibration ----------------
+    def save_irdata(self):
+        """Save energy_u16 (source of truth) alongside the radiance/temperature
+        derived from it at save time, plus the exact filter+calibration used,
+        so the recording can be reprocessed later if calibration changes."""
+        if not self.frames:
+            QtWidgets.QMessageBox.information(self, "Nothing to save", "No recorded frames to save.")
+            return
+        has_energy = all(getattr(b, "energy_u16", None) is not None for b in self.frames)
+        if not has_energy:
+            ret = QtWidgets.QMessageBox.question(
+                self, "No energy data",
+                "Some or all frames have no measured energy buffer (energy bridge not "
+                "connected). The dataset will still save temperature/raw, but cannot be "
+                "reprocessed later. Continue?")
+            if ret != QtWidgets.QMessageBox.Yes:
+                return
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Save unified dataset", "", "IR unified dataset (*.irdata)")
+        if not path:
+            return
+        try:
+            cal = self.calibrations.get(self.active_filter.name)
+            with h5py.File(path, "w") as f:
+                f.attrs["format"] = "OptrisIR_ESCA_irdata_v1"
+                f.attrs["emissivity"] = float(self.cam.emissivity)
+                f.attrs["transmission"] = float(self.cam.transmission)
+                f.attrs["camera_serial"] = self._calibration_serial
+                f.attrs["active_filter"] = json.dumps(self.active_filter.to_dict())
+                f.attrs["calibration"] = json.dumps(cal.to_dict()) if cal is not None else ""
+                f.attrs["mode"] = self.mode
+                f.attrs["palette"] = self.palette
+                f.attrs["scale_auto"] = int(self.scale_auto)
+                f.attrs["scale_min"] = float(self.scale_min)
+                f.attrs["scale_max"] = float(self.scale_max)
+                if self.roi is not None:
+                    f.attrs["roi"] = np.array(self.roi, dtype=np.int32)
+
+                tempwo = np.stack([b.temp_c_wo_emi for b in self.frames], axis=0)
+                f.create_dataset("temp_c_wo_emi", data=tempwo, compression="gzip")
+
+                if all(b.raw_u16 is not None for b in self.frames):
+                    raw = np.stack([b.raw_u16 for b in self.frames], axis=0)
+                    f.create_dataset("raw_u16", data=raw, compression="gzip")
+
+                if has_energy:
+                    energy = np.stack([b.energy_u16 for b in self.frames], axis=0)
+                    f.create_dataset("energy_u16", data=energy, compression="gzip")
+
+                radiance_stack, temp_corr_stack = [], []
+                for b in self.frames:
+                    temp_c, rad = self._bundle_view(b)
+                    radiance_stack.append(rad)
+                    temp_corr_stack.append(temp_c)
+                f.create_dataset("radiance", data=np.stack(radiance_stack, axis=0), compression="gzip")
+                f.create_dataset("temperature_corrected", data=np.stack(temp_corr_stack, axis=0), compression="gzip")
+
+            self._log(f"Saved unified dataset ({len(self.frames)} frames) to {os.path.basename(path)}")
+        except Exception as e:
+            QtWidgets.QMessageBox.critical(self, "Save error", str(e))
+            self._log(f"Save error: {e}")
+
+    def open_irdata(self):
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "Open unified dataset", "", "IR unified dataset (*.irdata)")
+        if not path:
+            return
+        try:
+            with h5py.File(path, "r") as f:
+                tempwo = f["temp_c_wo_emi"][...]
+                raw = f["raw_u16"][...] if "raw_u16" in f else None
+                energy = f["energy_u16"][...] if "energy_u16" in f else None
+                radiance = f["radiance"][...] if "radiance" in f else None
+                temp_corr = f["temperature_corrected"][...] if "temperature_corrected" in f else None
+
+                self.frames = []
+                for i in range(tempwo.shape[0]):
+                    self.frames.append(FrameBundle(
+                        raw_u16=raw[i] if raw is not None else None,
+                        temp_c_wo_emi=tempwo[i],
+                        energy_u16=energy[i] if energy is not None else None,
+                        radiance=radiance[i] if radiance is not None else None,
+                        temperature_corrected=temp_corr[i] if temp_corr is not None else None,
+                    ))
+
+                self.spin_eps.setValue(float(f.attrs.get("emissivity", 1.0)))
+                self.spin_tau.setValue(float(f.attrs.get("transmission", 1.0)))
+
+                m = f.attrs.get("mode", "Temperature")
+                if isinstance(m, bytes):
+                    m = m.decode("utf-8")
+                self.combo_mode.setCurrentText(str(m))
+
+                p = f.attrs.get("palette", "turbo")
+                if isinstance(p, bytes):
+                    p = p.decode("utf-8")
+                if str(p) in [self.combo_palette.itemText(i) for i in range(self.combo_palette.count())]:
+                    self.combo_palette.setCurrentText(str(p))
+
+                self.scale_auto = bool(int(f.attrs.get("scale_auto", 1)))
+                self.scale_min = float(f.attrs.get("scale_min", 0.0))
+                self.scale_max = float(f.attrs.get("scale_max", 1.0))
+                self.chk_auto.setChecked(self.scale_auto)
+                self.spin_cmin.setValue(self.scale_min)
+                self.spin_cmax.setValue(self.scale_max)
+                self.on_scale_changed()
+
+                roi = f.attrs.get("roi", None)
+                if roi is not None:
+                    roi = tuple(int(x) for x in np.array(roi).tolist())
+                    self.roi = roi
+                    self.lbl_roi.setText(f"ROI: x[{roi[0]}:{roi[2]}] y[{roi[1]}:{roi[3]}]")
+                else:
+                    self.roi = None
+                    self.lbl_roi.setText("ROI: none")
+
+                # Restore the filter/calibration that was active when this was
+                # saved, so the loaded file reproduces its original
+                # radiance/temperature exactly -- until the user explicitly
+                # recomputes with a (possibly newer) calibration.
+                filt_json = f.attrs.get("active_filter", None)
+                if filt_json:
+                    if isinstance(filt_json, bytes):
+                        filt_json = filt_json.decode("utf-8")
+                    filt = FilterDef.from_dict(json.loads(filt_json))
+                    if filt.name not in [x.name for x in self.filters]:
+                        self.filters.append(filt)
+                    self.active_filter = filt
+
+                    cal_json = f.attrs.get("calibration", None)
+                    if cal_json:
+                        if isinstance(cal_json, bytes):
+                            cal_json = cal_json.decode("utf-8")
+                        if cal_json.strip():
+                            self.calibrations[filt.name] = EnergyRadianceCalibration.from_dict(json.loads(cal_json))
+                    self._refresh_filter_combo()
+
+            self.slider.setMaximum(max(0, len(self.frames) - 1))
+            self.slider.setValue(0)
+            self.current_index = 0
+            self.last_bundle = self.frames[0] if self.frames else None
+            self.refresh_display()
+            self._log(f"Loaded unified dataset ({len(self.frames)} frames) from {os.path.basename(path)}")
+        except Exception as e:
+            QtWidgets.QMessageBox.critical(self, "Open error", str(e))
+            self._log(f"Open error: {e}")
+
+    def recompute_from_active_calibration(self):
+        """Reapply whichever calibration is currently active for the active
+        filter to the in-memory energy buffers, regenerating radiance and
+        temperature -- this is what lets a recording be reprocessed later if
+        calibration changes (the raw energy buffer is the source of truth)."""
+        if not self.frames:
+            self._log("Recompute: no frames loaded")
+            return
+        if not any(getattr(b, "energy_u16", None) is not None for b in self.frames):
+            QtWidgets.QMessageBox.information(
+                self, "No energy data",
+                "None of the loaded frames have a stored energy buffer to recompute from.")
+            return
+        for b in self.frames:
+            temp_c, rad = self._bundle_view(b)
+            b.radiance = rad
+            b.temperature_corrected = temp_c
+        self.refresh_display()
+        self._log(f"Recomputed {len(self.frames)} frame(s) using active filter '{self.active_filter.name}'")
+
     # ---------------- AVI export ----------------
     def export_avi(self):
         if not self.frames:
@@ -1781,7 +2438,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
             for b in self.frames:
                 temp_c, rad = self._bundle_view(b)
-                img = temp_c if self.mode == "Temperature" else rad
+                img = self._mode_image(b, temp_c, rad)
 
                 if fixed:
                     vmin, vmax = vmin_fixed, vmax_fixed
@@ -1813,35 +2470,125 @@ class MainWindow(QtWidgets.QMainWindow):
         super().closeEvent(event)
 
     def apply_theme(self, theme: str):
+        """Palette colors mirror the Basel QSS tokens (styles/basel-*.qss) so
+        native/QSS-unstyled chrome -- QMessageBox, tooltips-as-fallback --
+        stays consistent with the rest of the app instead of falling back to
+        Qt's generic Fusion palette."""
         app = QtWidgets.QApplication.instance()
+        pal = QtGui.QPalette()
         if theme == "Dark":
-            pal = QtGui.QPalette()
-            pal.setColor(QtGui.QPalette.Window, QtGui.QColor(30, 30, 30))
-            pal.setColor(QtGui.QPalette.WindowText, QtCore.Qt.white)
-            pal.setColor(QtGui.QPalette.Base, QtGui.QColor(20, 20, 20))
-            pal.setColor(QtGui.QPalette.AlternateBase, QtGui.QColor(35, 35, 35))
-            pal.setColor(QtGui.QPalette.ToolTipBase, QtCore.Qt.white)
-            pal.setColor(QtGui.QPalette.ToolTipText, QtCore.Qt.white)
-            pal.setColor(QtGui.QPalette.Text, QtCore.Qt.white)
-            pal.setColor(QtGui.QPalette.Button, QtGui.QColor(45, 45, 45))
-            pal.setColor(QtGui.QPalette.ButtonText, QtCore.Qt.white)
-            pal.setColor(QtGui.QPalette.BrightText, QtCore.Qt.red)
-            pal.setColor(QtGui.QPalette.Highlight, QtGui.QColor(0, 120, 215))
-            pal.setColor(QtGui.QPalette.HighlightedText, QtCore.Qt.white)
-            app.setPalette(pal)
+            pal.setColor(QtGui.QPalette.Window, QtGui.QColor("#20262A"))
+            pal.setColor(QtGui.QPalette.WindowText, QtGui.QColor(TEXT_DARK))
+            pal.setColor(QtGui.QPalette.Base, QtGui.QColor("#262D31"))
+            pal.setColor(QtGui.QPalette.AlternateBase, QtGui.QColor("#2A3236"))
+            pal.setColor(QtGui.QPalette.ToolTipBase, QtGui.QColor(TEXT_DARK))
+            pal.setColor(QtGui.QPalette.ToolTipText, QtGui.QColor("#20262A"))
+            pal.setColor(QtGui.QPalette.Text, QtGui.QColor(TEXT_DARK))
+            pal.setColor(QtGui.QPalette.Button, QtGui.QColor("#2D373C"))
+            pal.setColor(QtGui.QPalette.ButtonText, QtGui.QColor(TEXT_DARK))
+            pal.setColor(QtGui.QPalette.BrightText, QtGui.QColor(RED_DARK))
+            pal.setColor(QtGui.QPalette.Highlight, QtGui.QColor(ACCENT))
+            pal.setColor(QtGui.QPalette.HighlightedText, QtGui.QColor("#20262A"))
         else:
-            app.setPalette(app.style().standardPalette())
+            pal.setColor(QtGui.QPalette.Window, QtGui.QColor("#F4F6F5"))
+            pal.setColor(QtGui.QPalette.WindowText, QtGui.QColor(TEXT_LIGHT))
+            pal.setColor(QtGui.QPalette.Base, QtGui.QColor("#FFFFFF"))
+            pal.setColor(QtGui.QPalette.AlternateBase, QtGui.QColor("#F4F6F5"))
+            pal.setColor(QtGui.QPalette.ToolTipBase, QtGui.QColor(TEXT_LIGHT))
+            pal.setColor(QtGui.QPalette.ToolTipText, QtGui.QColor("#FFFFFF"))
+            pal.setColor(QtGui.QPalette.Text, QtGui.QColor(TEXT_LIGHT))
+            pal.setColor(QtGui.QPalette.Button, QtGui.QColor("#FFFFFF"))
+            pal.setColor(QtGui.QPalette.ButtonText, QtGui.QColor(TEXT_LIGHT))
+            pal.setColor(QtGui.QPalette.BrightText, QtGui.QColor(RED_LIGHT))
+            pal.setColor(QtGui.QPalette.Highlight, QtGui.QColor(ACCENT))
+            pal.setColor(QtGui.QPalette.HighlightedText, QtGui.QColor(TEXT_LIGHT))
+        app.setPalette(pal)
 
+        app.setStyleSheet(build_qss(theme))
+        self._current_theme = theme
+        self._refresh_toolbar_icons()
         self._log(f"Theme set: {theme}")
 
 
 # ============================================================
 # Splash + main
 # ============================================================
+class SplashScreen(QtWidgets.QWidget):
+    """Modern splash screen: the generated splash_bg.png (rounded card, mark,
+    wordmark) as a background, plus a REAL QProgressBar/status label overlay
+    (not baked into the image) so it can genuinely animate through real
+    startup milestones via set_progress()."""
+
+    def __init__(self):
+        super().__init__(None, QtCore.Qt.SplashScreen | QtCore.Qt.WindowStaysOnTopHint)
+        self.setAttribute(QtCore.Qt.WA_TranslucentBackground)
+
+        self._bg = QtGui.QPixmap(str(SPLASH_PATH))
+        self.setFixedSize(self._bg.size())
+
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(48, 0, 48, 40)
+        layout.addStretch(1)
+
+        self.progress = QtWidgets.QProgressBar()
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self.progress.setTextVisible(False)
+        self.progress.setFixedHeight(6)
+
+        self.status_label = QtWidgets.QLabel("Starting...")
+        self.status_label.setAlignment(QtCore.Qt.AlignCenter)
+        self.status_label.setStyleSheet("color: #9aa4b0; font-size: 11px; background: transparent;")
+
+        layout.addWidget(self.progress)
+        layout.addSpacing(8)
+        layout.addWidget(self.status_label)
+
+        # Colors (mint chunk, etc.) come from the app-wide Basel stylesheet,
+        # already applied in main() before this widget is constructed --
+        # only the slim fixed height above is splash-specific.
+
+        screen_geo = QtWidgets.QApplication.primaryScreen().availableGeometry()
+        self.move(screen_geo.center().x() - self.width() // 2,
+                  screen_geo.center().y() - self.height() // 2)
+
+    def set_progress(self, value: int, message: str):
+        self.progress.setValue(value)
+        self.status_label.setText(message)
+        QtWidgets.QApplication.processEvents()
+
+    def paintEvent(self, event):
+        painter = QtGui.QPainter(self)
+        painter.drawPixmap(0, 0, self._bg)
+        super().paintEvent(event)
+
+
 def main():
-    sdk_dir = ensure_sdk_in_appdata()
+    app = QtWidgets.QApplication(sys.argv)
+    QtWidgets.QApplication.setStyle("Fusion")
+    # Applied once here (before the splash exists) so the splash's own
+    # progress bar already picks up the Basel look; MainWindow.__init__
+    # re-applies it (still "Light" by default) once the window is built.
+    app.setStyleSheet(build_qss("Light"))
+
+    if ICON_PATH.exists():
+        app.setWindowIcon(QtGui.QIcon(str(ICON_PATH)))
+
+    splash = SplashScreen() if SPLASH_PATH.exists() else None
+    if splash is not None:
+        splash.show()
+        splash.set_progress(10, "Checking SDK paths...")
+
+    # SDK_DIR/CONFIG_XML were already seeded into %APPDATA% at import time
+    # (see get_sdk_dir()); nothing left to do here.
     dll_path, cfg = _check_paths()
 
+    if splash is not None:
+        splash.set_progress(35, "Cleaning old logs...")
+    cleanup_old_logs()
+
+    if splash is not None:
+        splash.set_progress(55, "Preparing camera backend...")
     # Prefer the C++ energy bridge (real measured radiance) when its DLL is present;
     # otherwise fall back to the flat-C camera (temperature only).
     bridge_dll = str(SDK_DIR / "optris_energy_bridge.dll")
@@ -1850,26 +2597,16 @@ def main():
     else:
         cam = OptrisIR(dll_path, cfg)
 
-    app = QtWidgets.QApplication(sys.argv)
-
-    # Set global icon (taskbar + window)
-    if ICON_PATH.exists():
-        app.setWindowIcon(QtGui.QIcon(str(ICON_PATH)))
-
-    splash = None
-    if SPLASH_PATH.exists():
-        pix = QtGui.QPixmap(str(SPLASH_PATH))
-        splash = QtWidgets.QSplashScreen(pix)
-        splash.setWindowFlag(QtCore.Qt.WindowStaysOnTopHint, True)
-        splash.show()
-        app.processEvents()
-
+    if splash is not None:
+        splash.set_progress(80, "Building interface...")
     w = MainWindow(cam)
     w.resize(1500, 900)
-    w.show()
 
     if splash is not None:
-        splash.finish(w)
+        splash.set_progress(100, "Ready")
+    w.show()
+    if splash is not None:
+        splash.close()
 
     sys.exit(app.exec())
 
