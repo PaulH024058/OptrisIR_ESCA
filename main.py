@@ -41,6 +41,8 @@ except Exception:
     invert_planck_mono = None
     calibration_store = None
 
+import camera_tools
+
 def resource_dir() -> Path:
     # When frozen, use the folder that actually contains the .exe on disk --
     # NOT sys._MEIPASS. _MEIPASS is a private extraction dir (one-file) or
@@ -139,6 +141,11 @@ SDK_DIR = SDK_DIR / "x64"
 DLL_NAME = "libirimager.dll"
 os.add_dll_directory(str(SDK_DIR))
 dll_path = SDK_DIR / DLL_NAME
+
+# irFindSerials.exe / irDownloadCalibration.exe -- shipped read-only next to
+# the app (not copied into the writable AppData sdk/ copy, they're just
+# invoked as external tools, not loaded as DLLs).
+BIN_DIR = BASE_DIR / "bin" / "x64"
 
 
 
@@ -657,28 +664,52 @@ class MplImageWidget(QtWidgets.QWidget):
 # ROI list dialog
 # ============================================================
 class RoiListDialog(QtWidgets.QDialog):
-    """Manage saved ROIs: select/rename/delete, and compute per-ROI emissivity
-    using whichever method matches the app's current mode (Temperature ->
-    TC/Planck, Radiance -> blackbody radiance)."""
+    """Manage saved ROIs: select/rename/delete, and compute per-ROI
+    emissivity. Each row picks its own method (TC/Planck vs blackbody
+    radiance) independently -- it no longer follows the app's current
+    display mode."""
 
     COLS = ("Name", "Coords", "Mean Temp (C)", "Mean Radiance", "eps", "Method", "")
+    METHODS = ("TC/Planck", "BB radiance")
 
     def __init__(self, main_window: "MainWindow"):
         super().__init__(main_window)
         self.mw = main_window
         self.setWindowTitle("ROI list")
-        self.resize(760, 360)
+        self.resize(860, 400)
 
         layout = QtWidgets.QVBoxLayout(self)
+
+        info = QtWidgets.QLabel(
+            "Pick a method per row to compute its emissivity (ε): "
+            "<b>TC/Planck</b> compares against the thermocouple temperature set in "
+            "Tools → Emissivity tools; <b>BB radiance</b> divides by the blackbody "
+            "radiance set there. Click <b>Refresh</b> after changing methods or "
+            "reference values.")
+        info.setWordWrap(True)
+        layout.addWidget(info)
 
         self.table = QtWidgets.QTableWidget(0, len(self.COLS))
         self.table.setHorizontalHeaderLabels(self.COLS)
         self.table.verticalHeader().setVisible(False)
-        self.table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
+        # Method (combo box) and the trailing Select/Delete actions column
+        # need to fit their actual widget, not share the stretch evenly --
+        # that was clipping both button labels ("Select"/"Delete" -> "elec"/"elet").
+        header.setSectionResizeMode(5, QtWidgets.QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(6, QtWidgets.QHeaderView.ResizeToContents)
+        self.table.horizontalHeaderItem(4).setToolTip(
+            "Emissivity computed with this row's selected method")
+        self.table.horizontalHeaderItem(5).setToolTip(
+            "TC/Planck: needs a thermocouple reading, no calibration required for a "
+            "broadband filter (mono filters need one built first).\n"
+            "BB radiance: needs a known blackbody radiance value.")
         layout.addWidget(self.table)
 
         btn_row = QtWidgets.QHBoxLayout()
-        self.btn_refresh = QtWidgets.QPushButton("Refresh (T / Radiance / eps)")
+        self.btn_refresh = QtWidgets.QPushButton("Refresh")
+        self.btn_refresh.setToolTip("Recompute mean temperature/radiance and ε for every row")
         self.btn_refresh.clicked.connect(self.refresh_all)
         btn_row.addWidget(self.btn_refresh)
         btn_row.addStretch(1)
@@ -694,6 +725,9 @@ class RoiListDialog(QtWidgets.QDialog):
         for i, entry in enumerate(self.mw.roi_list):
             self._add_row(i, entry)
 
+    def _default_method(self) -> str:
+        return "TC/Planck" if self.mw.mode == "Temperature" else "BB radiance"
+
     def _add_row(self, i: int, entry: dict):
         self.table.insertRow(i)
 
@@ -704,10 +738,17 @@ class RoiListDialog(QtWidgets.QDialog):
         coords_item.setFlags(coords_item.flags() & ~QtCore.Qt.ItemIsEditable)
         self.table.setItem(i, 1, coords_item)
 
-        for col in (2, 3, 4, 5):
+        for col in (2, 3, 4):
             it = QtWidgets.QTableWidgetItem("")
             it.setFlags(it.flags() & ~QtCore.Qt.ItemIsEditable)
             self.table.setItem(i, col, it)
+
+        entry.setdefault("method", self._default_method())
+        combo = QtWidgets.QComboBox()
+        combo.addItems(self.METHODS)
+        combo.setCurrentText(entry["method"])
+        combo.currentTextChanged.connect(lambda text, e=entry: e.__setitem__("method", text))
+        self.table.setCellWidget(i, 5, combo)
 
         actions = QtWidgets.QWidget()
         h = QtWidgets.QHBoxLayout(actions)
@@ -741,19 +782,30 @@ class RoiListDialog(QtWidgets.QDialog):
         if bundle is None:
             self.mw._log("ROI list: no frame to measure")
             return
-        temp_c, _ = self.mw._bundle_view(bundle)
+        temp_c, rad = self.mw._bundle_view(bundle)
+        mono_uncalibrated = (
+            self.mw.active_filter.kind == "mono"
+            and not getattr(self.mw.calibrations.get(self.mw.active_filter.name), "valid", False)
+        )
         for i, entry in enumerate(self.mw.roi_list):
             entry["name"] = self.table.item(i, 0).text() or entry["name"]
             coords = entry["coords"]
+            method = entry.get("method", self._default_method())
+
             mean_t = float(np.nanmean(self.mw._roi_slice(temp_c, coords)))
-            _, rad = self.mw._bundle_view(bundle)
             mean_r = float(np.nanmean(self.mw._roi_slice(rad, coords)))
-            eps, method = self.mw._emissivity_for_roi(bundle, coords)
+            if method == "TC/Planck":
+                eps = self.mw._emissivity_tc(bundle, coords)
+            else:
+                eps = self.mw._emissivity_bb(bundle, coords)
 
             self.table.item(i, 2).setText(f"{mean_t:.2f}")
             self.table.item(i, 3).setText(f"{mean_r:.6e}")
-            self.table.item(i, 4).setText(f"{eps:.6f}" if not np.isnan(eps) else "n/a")
-            self.table.item(i, 5).setText(method)
+            if np.isnan(eps):
+                reason = " (needs calibration)" if (method == "TC/Planck" and mono_uncalibrated) else ""
+                self.table.item(i, 4).setText(f"n/a{reason}")
+            else:
+                self.table.item(i, 4).setText(f"{eps:.6f}")
         self.mw._log("ROI list refreshed")
 
 
@@ -854,6 +906,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self.calibrations: dict[str, EnergyRadianceCalibration] = {}  # keyed by filter name
         self._cal_points: list[tuple[float, float]] = []     # (mean_energy_counts, T_degC)
 
+        # Apply the palette *before* building any widgets: matplotlib's
+        # NavigationToolbar2QT (built inside _build_ui -> MplImageWidget)
+        # bakes its icons once at construction time based on whatever
+        # palette is ambient right then -- if that happens before the real
+        # theme is applied, its icons come out wrong (see apply_theme /
+        # _refresh_mpl_toolbar_icons for the runtime-switch half of this fix).
+        QtWidgets.QApplication.instance().setPalette(self._make_palette("Light"))
+
         # build UI
         self._build_menu()
         self._build_ui()
@@ -932,6 +992,13 @@ class MainWindow(QtWidgets.QMainWindow):
         act_instrument = QtWidgets.QWidgetAction(cam_menu)
         act_instrument.setDefaultWidget(instrument_widget)
         cam_menu.addAction(act_instrument)
+
+        self.act_detect = QtGui.QAction("Detect instrument", self)
+        self.act_detect.setStatusTip(
+            "Auto-detect the attached camera's serial and, if its calibration "
+            "isn't installed yet, offer to download it")
+        cam_menu.addAction(self.act_detect)
+        self.act_detect.triggered.connect(self.detect_instrument)
         cam_menu.addSeparator()
 
         self.act_connect = QtGui.QAction("Connect", self)
@@ -1711,6 +1778,53 @@ class MainWindow(QtWidgets.QMainWindow):
             self.combo_serial.setCurrentText(f"SN{active}")
         self.combo_serial.blockSignals(False)
 
+    def detect_instrument(self):
+        """Camera menu -> Detect instrument: auto-detect the attached
+        camera's serial via irFindSerials.exe, and if its calibration
+        folder doesn't exist yet, offer to fetch it via
+        irDownloadCalibration.exe (needs internet access -- confirmed each
+        time before downloading, never silently). Doesn't auto-connect --
+        same as picking a serial manually, Connect is still a separate step."""
+        self._log("Detecting attached camera...")
+        serial = camera_tools.find_attached_serial(BIN_DIR)
+        if serial is None:
+            QtWidgets.QMessageBox.information(
+                self, "No camera detected",
+                "No attached camera was found. Check the USB connection and try again.")
+            self._log("Detect instrument: no camera found")
+            return
+
+        self._log(f"Detected camera serial: {serial}")
+        if serial in list_camera_profiles():
+            self._refresh_camera_list()
+            self.combo_serial.setCurrentText(f"SN{serial}")
+            self._log(f"Calibration for SN{serial} already installed; selected it.")
+            return
+
+        ret = QtWidgets.QMessageBox.question(
+            self, "Download calibration?",
+            f"Detected camera SN{serial}, but its calibration files aren't "
+            f"installed yet.\n\nDownload them now from Optris's calibration "
+            f"server? This requires an internet connection.")
+        if ret != QtWidgets.QMessageBox.Yes:
+            self._log("Calibration download declined by user")
+            return
+
+        self._log(f"Downloading calibration for SN{serial}...")
+        ok, output = camera_tools.download_calibration(BIN_DIR, serial, CONFIG_XML.parent)
+        if ok:
+            self._log(f"Calibration downloaded for SN{serial}")
+            self._refresh_camera_list()
+            self.combo_serial.setCurrentText(f"SN{serial}")
+            QtWidgets.QMessageBox.information(
+                self, "Calibration downloaded",
+                f"Calibration for SN{serial} was downloaded successfully.")
+        else:
+            self._log(f"Calibration download failed for SN{serial}: {output}")
+            QtWidgets.QMessageBox.critical(
+                self, "Download failed",
+                f"Could not download calibration for SN{serial}.\n\n{output}")
+
     def connect_camera(self):
         serial = self.combo_serial.currentText().removeprefix("SN")
         if serial:
@@ -2042,13 +2156,6 @@ class MainWindow(QtWidgets.QMainWindow):
         _, rad = self._bundle_view(bundle)
         measured_radiance = float(np.nanmean(self._roi_slice(rad, roi)))
         return measured_radiance / bb
-
-    def _emissivity_for_roi(self, bundle: FrameBundle, roi: Optional[Tuple[int, int, int, int]]) -> Tuple[float, str]:
-        """Auto-pick the calculation method from the current display mode:
-        Temperature mode -> thermocouple/Planck, Radiance/Energy mode -> blackbody radiance."""
-        if self.mode == "Temperature":
-            return self._emissivity_tc(bundle, roi), "TC/Planck"
-        return self._emissivity_bb(bundle, roi), "BB radiance"
 
     def compute_emissivity_planck(self):
         bundle = self._current_bundle()
@@ -2469,12 +2576,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self._log("App closed")
         super().closeEvent(event)
 
-    def apply_theme(self, theme: str):
+    def _make_palette(self, theme: str) -> QtGui.QPalette:
         """Palette colors mirror the Basel QSS tokens (styles/basel-*.qss) so
         native/QSS-unstyled chrome -- QMessageBox, tooltips-as-fallback --
         stays consistent with the rest of the app instead of falling back to
         Qt's generic Fusion palette."""
-        app = QtWidgets.QApplication.instance()
         pal = QtGui.QPalette()
         if theme == "Dark":
             pal.setColor(QtGui.QPalette.Window, QtGui.QColor("#20262A"))
@@ -2502,11 +2608,32 @@ class MainWindow(QtWidgets.QMainWindow):
             pal.setColor(QtGui.QPalette.BrightText, QtGui.QColor(RED_LIGHT))
             pal.setColor(QtGui.QPalette.Highlight, QtGui.QColor(ACCENT))
             pal.setColor(QtGui.QPalette.HighlightedText, QtGui.QColor(TEXT_LIGHT))
-        app.setPalette(pal)
+        return pal
 
+    def _refresh_mpl_toolbar_icons(self):
+        """matplotlib's NavigationToolbar2QT bakes each icon once (as a
+        static QPixmap, recolored for dark/light based on the palette at the
+        time), so it never reacts to app.setPalette() on its own -- neither
+        at first paint (if the palette wasn't set yet when it was
+        constructed) nor on a later Light/Dark switch. Rebuild them here
+        using the toolbar's own _icon() so both cases stay correct."""
+        toolbar = getattr(self.img_widget, "toolbar", None)
+        if toolbar is None:
+            return
+        for text, tooltip_text, image_file, callback in toolbar.toolitems:
+            if image_file is None:
+                continue
+            action = toolbar._actions.get(callback)
+            if action is not None:
+                action.setIcon(toolbar._icon(image_file + ".png"))
+
+    def apply_theme(self, theme: str):
+        app = QtWidgets.QApplication.instance()
+        app.setPalette(self._make_palette(theme))
         app.setStyleSheet(build_qss(theme))
         self._current_theme = theme
         self._refresh_toolbar_icons()
+        self._refresh_mpl_toolbar_icons()
         self._log(f"Theme set: {theme}")
 
 
