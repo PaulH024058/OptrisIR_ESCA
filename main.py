@@ -669,23 +669,23 @@ class RoiListDialog(QtWidgets.QDialog):
     radiance) independently -- it no longer follows the app's current
     display mode."""
 
-    COLS = ("Name", "Coords", "Mean Temp (C)", "Mean Radiance", "eps", "Method", "")
+    COLS = ("Name", "Coords", "Mean Temp (C)", "Mean Radiance", "eps", "Method", "Reference", "")
     METHODS = ("TC/Planck", "BB radiance")
 
     def __init__(self, main_window: "MainWindow"):
         super().__init__(main_window)
         self.mw = main_window
         self.setWindowTitle("ROI list")
-        self.resize(860, 400)
+        self.resize(940, 400)
 
         layout = QtWidgets.QVBoxLayout(self)
 
         info = QtWidgets.QLabel(
-            "Pick a method per row to compute its emissivity (ε): "
-            "<b>TC/Planck</b> compares against the thermocouple temperature set in "
-            "Tools → Emissivity tools; <b>BB radiance</b> divides by the blackbody "
-            "radiance set there. Click <b>Refresh</b> after changing methods or "
-            "reference values.")
+            "Pick a method per row to compute its emissivity (ε), and set that "
+            "row's own <b>Reference</b> value: <b>TC/Planck</b> compares against a "
+            "thermocouple temperature (°C); <b>BB radiance</b> divides by a known "
+            "blackbody radiance. Each row keeps its own reference, independent of "
+            "the Emissivity tools dialog. Click <b>Refresh</b> after changes.")
         info.setWordWrap(True)
         layout.addWidget(info)
 
@@ -694,17 +694,22 @@ class RoiListDialog(QtWidgets.QDialog):
         self.table.verticalHeader().setVisible(False)
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
-        # Method (combo box) and the trailing Select/Delete actions column
-        # need to fit their actual widget, not share the stretch evenly --
-        # that was clipping both button labels ("Select"/"Delete" -> "elec"/"elet").
+        # Method/Reference (combo + spin box) and the trailing Select/Delete
+        # actions column need to fit their actual widget, not share the
+        # stretch evenly -- that was clipping the button labels
+        # ("Select"/"Delete" -> "elec"/"elet").
         header.setSectionResizeMode(5, QtWidgets.QHeaderView.ResizeToContents)
         header.setSectionResizeMode(6, QtWidgets.QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(7, QtWidgets.QHeaderView.ResizeToContents)
         self.table.horizontalHeaderItem(4).setToolTip(
-            "Emissivity computed with this row's selected method")
+            "Emissivity computed with this row's selected method and reference value")
         self.table.horizontalHeaderItem(5).setToolTip(
             "TC/Planck: needs a thermocouple reading, no calibration required for a "
             "broadband filter (mono filters need one built first).\n"
             "BB radiance: needs a known blackbody radiance value.")
+        self.table.horizontalHeaderItem(6).setToolTip(
+            "This row's own reference value -- a thermocouple temperature (°C) for "
+            "TC/Planck, or a blackbody radiance for BB radiance. Independent per row.")
         layout.addWidget(self.table)
 
         btn_row = QtWidgets.QHBoxLayout()
@@ -728,6 +733,33 @@ class RoiListDialog(QtWidgets.QDialog):
     def _default_method(self) -> str:
         return "TC/Planck" if self.mw.mode == "Temperature" else "BB radiance"
 
+    def _configure_ref_spin(self, spin: QtWidgets.QDoubleSpinBox, entry: dict):
+        """Show/edit whichever of the row's two stored reference values
+        matches its current method -- both are kept independently per row so
+        switching a row's method back and forth doesn't lose either one."""
+        spin.blockSignals(True)
+        if entry["method"] == "TC/Planck":
+            spin.setRange(-50.0, 3000.0)
+            spin.setDecimals(1)
+            spin.setSuffix(" °C")
+            spin.setValue(entry["tc_temp"])
+        else:
+            spin.setRange(0.0, 1e25)
+            spin.setDecimals(6)
+            spin.setSuffix("")
+            spin.setValue(entry["bb_radiance"])
+        spin.blockSignals(False)
+
+    def _on_method_changed(self, entry: dict, method: str, spin: QtWidgets.QDoubleSpinBox):
+        entry["method"] = method
+        self._configure_ref_spin(spin, entry)
+
+    def _store_ref_value(self, entry: dict, value: float):
+        if entry["method"] == "TC/Planck":
+            entry["tc_temp"] = value
+        else:
+            entry["bb_radiance"] = value
+
     def _add_row(self, i: int, entry: dict):
         self.table.insertRow(i)
 
@@ -744,10 +776,19 @@ class RoiListDialog(QtWidgets.QDialog):
             self.table.setItem(i, col, it)
 
         entry.setdefault("method", self._default_method())
+        entry.setdefault("tc_temp", float(self.mw.spin_tc.value()))
+        entry.setdefault("bb_radiance", float(self.mw.spin_bb_rad.value()))
+
+        ref_spin = QtWidgets.QDoubleSpinBox()
+        self._configure_ref_spin(ref_spin, entry)
+        ref_spin.valueChanged.connect(lambda value, e=entry: self._store_ref_value(e, value))
+        self.table.setCellWidget(i, 6, ref_spin)
+
         combo = QtWidgets.QComboBox()
         combo.addItems(self.METHODS)
         combo.setCurrentText(entry["method"])
-        combo.currentTextChanged.connect(lambda text, e=entry: e.__setitem__("method", text))
+        combo.currentTextChanged.connect(
+            lambda text, e=entry, spin=ref_spin: self._on_method_changed(e, text, spin))
         self.table.setCellWidget(i, 5, combo)
 
         actions = QtWidgets.QWidget()
@@ -757,7 +798,7 @@ class RoiListDialog(QtWidgets.QDialog):
         btn_delete = QtWidgets.QPushButton("Delete")
         h.addWidget(btn_select)
         h.addWidget(btn_delete)
-        self.table.setCellWidget(i, 6, actions)
+        self.table.setCellWidget(i, 7, actions)
 
         btn_select.clicked.connect(lambda _, idx=i: self.select_roi(idx))
         btn_delete.clicked.connect(lambda _, idx=i: self.delete_roi(idx))
@@ -795,9 +836,9 @@ class RoiListDialog(QtWidgets.QDialog):
             mean_t = float(np.nanmean(self.mw._roi_slice(temp_c, coords)))
             mean_r = float(np.nanmean(self.mw._roi_slice(rad, coords)))
             if method == "TC/Planck":
-                eps = self.mw._emissivity_tc(bundle, coords)
+                eps = self.mw._emissivity_tc(bundle, coords, tc_temp_c=entry.get("tc_temp"))
             else:
-                eps = self.mw._emissivity_bb(bundle, coords)
+                eps = self.mw._emissivity_bb(bundle, coords, bb_radiance=entry.get("bb_radiance"))
 
             self.table.item(i, 2).setText(f"{mean_t:.2f}")
             self.table.item(i, 3).setText(f"{mean_r:.6e}")
@@ -2109,7 +2150,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.refresh_display()
 
     # ---------------- emissivity tools ----------------
-    def _emissivity_tc(self, bundle: FrameBundle, roi: Optional[Tuple[int, int, int, int]]) -> float:
+    def _emissivity_tc(self, bundle: FrameBundle, roi: Optional[Tuple[int, int, int, int]],
+                       tc_temp_c: Optional[float] = None) -> float:
         """Emissivity from a reference (thermocouple) temperature, using
         whichever radiance the *active filter* actually measures:
 
@@ -2129,8 +2171,14 @@ class MainWindow(QtWidgets.QMainWindow):
         true emissivity eps, emits (tau=1, no reflected background):
             L_object = eps * Ref(T_true)
         Since L_detected == L_object: eps = L_detected / Ref(T_true)
+
+        tc_temp_c overrides the Emissivity tools dialog's shared TC Temp spin
+        box (used by the ROI list, where each row has its own reference
+        temperature) -- defaults to that shared value when omitted, so the
+        Emissivity tools dialog's own behavior is unchanged.
         """
-        T_true = float(self.spin_tc.value()) + 273.15
+        T_true_c = self.spin_tc.value() if tc_temp_c is None else tc_temp_c
+        T_true = float(T_true_c) + 273.15
         L_true = self.active_filter.reference_radiance(T_true)
 
         if self.active_filter.kind == "mono":
@@ -2145,12 +2193,18 @@ class MainWindow(QtWidgets.QMainWindow):
 
         return L_cam / L_true if L_true > 0 else float("nan")
 
-    def _emissivity_bb(self, bundle: FrameBundle, roi: Optional[Tuple[int, int, int, int]]) -> float:
+    def _emissivity_bb(self, bundle: FrameBundle, roi: Optional[Tuple[int, int, int, int]],
+                      bb_radiance: Optional[float] = None) -> float:
         """Emissivity from a known blackbody reference radiance (band
         radiance for a broadband filter, spectral radiance for a mono
         filter -- see `fill_bb_radiance_from_temp` to compute it from a BB
-        source temperature using the active filter's physics)."""
-        bb = float(self.spin_bb_rad.value())
+        source temperature using the active filter's physics).
+
+        bb_radiance overrides the Emissivity tools dialog's shared BB
+        radiance spin box (used by the ROI list, where each row has its own
+        reference value) -- defaults to that shared value when omitted, so
+        the Emissivity tools dialog's own behavior is unchanged."""
+        bb = float(self.spin_bb_rad.value() if bb_radiance is None else bb_radiance)
         if bb <= 0:
             return float("nan")
         _, rad = self._bundle_view(bundle)
