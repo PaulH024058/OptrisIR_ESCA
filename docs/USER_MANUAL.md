@@ -205,10 +205,10 @@ Open **Tools → Calibration manager...**:
    disk** for this camera + filter.
 6. **Clear points** discards the in-progress reference points (and the
    built calibration) for the active filter, reverting Radiance to the
-   Stefan-Boltzmann fallback.
+   temperature-derived fallback.
 
 Until a filter has a calibration, Radiance mode falls back to a
-temperature-derived Stefan-Boltzmann estimate rather than a real measurement
+temperature-derived in-band Planck estimate rather than a real measurement
 — the calibration status label makes this explicit.
 
 ---
@@ -230,6 +230,11 @@ Two independent ways to back out a target's real emissivity, both filter-aware:
   radiance value (or click **Fill BB radiance from T** to compute it
   automatically from a source temperature, using the active filter's
   physics) and click **Compute emissivity (Blackbody radiance input)**.
+  Works uncalibrated for a broadband filter (via the temperature-derived
+  fallback radiance); for a mono filter it needs that filter's calibration.
+
+Both methods account for the transmissivity (τ) spin box the same way, so
+they give the same ε for the same target.
 
 See [Appendix A](#appendix-a--calculation-reference) for the exact formulas.
 
@@ -309,7 +314,7 @@ font. Light is the default on launch.
   before connecting.
 - **Radiance mode looks like raw counts / doesn't change with emissivity** —
   no calibration has been built yet for the active filter; it's showing the
-  Stefan-Boltzmann fallback (Temperature mode is unaffected by this — it
+  temperature-derived in-band Planck fallback (Temperature mode is unaffected by this — it
   always uses the emissivity/transmissivity correction). Build a
   calibration ([§8](#8-filters-and-calibration)).
 - **Mono filter temperature looks wrong/extreme** — the calibration's
@@ -389,9 +394,13 @@ frame's energy buffer.
 if cal is valid and energy available:
     radiance = cal.apply(energy) / tau                      # real measured
 else:
-    radiance = SIGMA · (T_sdk_broadband + 273.15)⁴ / tau     # fallback
-                                                              (SIGMA = 5.670374419e-8, Stefan-Boltzmann constant)
+    radiance = Ref_band(T_sdk_broadband + 273.15) / tau      # fallback (A.1)
 ```
+
+The fallback uses the active filter's band (the default 7.5–13 µm band
+when a mono filter is active, for display only). It is in the same units
+as `Ref(T)` [W m⁻² sr⁻¹], so the blackbody emissivity method (A.7) stays
+consistent without a calibration.
 
 **Temperature:**
 ```
@@ -414,8 +423,11 @@ computation, always reported as if emissivity/transmissivity were 1.
 L_true = Ref(T_true)                    # A.1 or A.2, T_true = thermocouple reading
 L_cam  = Ref(T_cam_eps1)                # broadband filter: camera's own eps=1 reading
        = mean(cal.apply(energy))        # mono filter: calibrated measured radiance directly
-eps = L_cam / L_true
+eps = L_cam / (tau · L_true)
 ```
+
+The detector sees `tau · eps · Ref(T_true)`, hence the `tau` — the same
+correction the blackbody method gets through A.5's `/ tau`.
 
 For a broadband filter this needs no calibration at all — the same band
 integral is applied to both sides, so the camera's internal calibration

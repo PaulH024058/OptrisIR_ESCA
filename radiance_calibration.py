@@ -62,6 +62,45 @@ def planck_band_radiance(T_kelvin: float,
     return float(np.trapezoid(B, wl))
 
 
+# Temperature lookup table for planck_band_radiance_map: covers every range
+# the camera can report (and then some), at 0.5 K spacing.
+_BAND_LUT_T = np.arange(100.0, 3000.0 + 0.5, 0.5)
+_band_lut_cache: dict = {}
+
+
+def _band_lut(lam1: float, lam2: float) -> np.ndarray:
+    key = (float(lam1), float(lam2))
+    lut = _band_lut_cache.get(key)
+    if lut is None:
+        wl = np.linspace(lam1, lam2, 1024)
+        c1 = 2.0 * _H * _C * _C
+        c2 = _H * _C / _K
+        chunks = []
+        for Tc in np.array_split(_BAND_LUT_T, 16):
+            B = (c1 / wl**5) / (np.exp(c2 / (wl[None, :] * Tc[:, None])) - 1.0)
+            chunks.append(np.trapezoid(B, wl, axis=1))
+        lut = np.concatenate(chunks)
+        _band_lut_cache[key] = lut
+    return lut
+
+
+def planck_band_radiance_map(T_kelvin,
+                             lam1: float = BAND_LAMBDA1,
+                             lam2: float = BAND_LAMBDA2) -> np.ndarray:
+    """Vectorized planck_band_radiance for a whole image of temperatures.
+
+    Evaluating the band integral per pixel is too heavy for live frames, so
+    it is computed once per band on a 0.5 K temperature grid (cached) and
+    linearly interpolated -- the band radiance is smooth in T, so the
+    interpolation error (~1e-5 relative) is far below the camera's noise.
+    Non-finite temperatures, or ones outside 100-3000 K, map to NaN."""
+    T = np.asarray(T_kelvin, dtype=np.float64)
+    out = np.full(T.shape, np.nan)
+    ok = np.isfinite(T) & (T >= _BAND_LUT_T[0]) & (T <= _BAND_LUT_T[-1])
+    out[ok] = np.interp(T[ok], _BAND_LUT_T, _band_lut(lam1, lam2))
+    return out
+
+
 def planck_mono_radiance(T_kelvin, wavelength_m: float):
     """Monochromatic Planck spectral radiance L_lambda [W m^-3 sr^-1] of a
     blackbody at T_kelvin, at a single wavelength. Scalar or ndarray in,

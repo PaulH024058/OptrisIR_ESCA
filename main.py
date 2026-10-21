@@ -30,7 +30,7 @@ try:
     from energy_bridge import OptrisEnergyBridge
     from radiance_calibration import (
         EnergyRadianceCalibration, FilterDef, DEFAULT_BROADBAND_FILTER,
-        invert_planck_mono,
+        invert_planck_mono, planck_band_radiance_map,
     )
     import calibration_store
 except Exception:
@@ -39,6 +39,7 @@ except Exception:
     FilterDef = None
     DEFAULT_BROADBAND_FILTER = None
     invert_planck_mono = None
+    planck_band_radiance_map = None
     calibration_store = None
 
 import camera_tools
@@ -61,7 +62,6 @@ def appdata_roaming_dir() -> Path:
         p = str(Path.home() / "AppData" / "Roaming")
     return Path(p)
 
-SIGMA = 5.670374419e-8
 DEFAULT_FPS = 27
 DEFAULT_T_RANGE = (-20, 100)  # you confirmed this fixes your init
 
@@ -843,7 +843,7 @@ class RoiListDialog(QtWidgets.QDialog):
             self.table.item(i, 2).setText(f"{mean_t:.2f}")
             self.table.item(i, 3).setText(f"{mean_r:.6e}")
             if np.isnan(eps):
-                reason = " (needs calibration)" if (method == "TC/Planck" and mono_uncalibrated) else ""
+                reason = " (needs calibration)" if mono_uncalibrated else ""
                 self.table.item(i, 4).setText(f"n/a{reason}")
             else:
                 self.table.item(i, 4).setText(f"{eps:.6f}")
@@ -1447,7 +1447,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.spin_tc.setValue(25.0)
         self.spin_tc.setDecimals(1)
 
-        self.btn_planck = QtWidgets.QPushButton("Compute emissivity (Planck 7.5–14 µm)")
+        # label carries the active filter's band; set in _update_cal_status_label
+        self.btn_planck = QtWidgets.QPushButton("Compute emissivity (Planck)")
         self.ed_emi_planck = QtWidgets.QLineEdit()
         self.ed_emi_planck.setReadOnly(True)
 
@@ -1612,6 +1613,9 @@ class MainWindow(QtWidgets.QMainWindow):
         x0, y0, x1, y1 = roi
         return arr[y0:y1, x0:x1]
 
+    def _active_cal_valid(self) -> bool:
+        return getattr(self.calibrations.get(self.active_filter.name), "valid", False)
+
     def _bundle_view(self, bundle: FrameBundle) -> tuple[np.ndarray, np.ndarray]:
         eps = float(self.cam.emissivity)
         tau = float(self.cam.transmission)
@@ -1627,11 +1631,16 @@ class MainWindow(QtWidgets.QMainWindow):
             rad = cal.apply(energy) / tau
         else:
             T_k_sdk = bundle.temp_c_wo_emi + 273.15
-            # Fallback: radiance derived from the SDK's own broadband
-            # temperature channel (Stefan-Boltzmann). Only physically
-            # meaningful for the broadband case -- mono filters need a real
-            # calibration to report anything.
-            rad = (SIGMA * (T_k_sdk ** 4)) / tau
+            # Fallback: in-band radiance [W/m^2/sr] derived from the SDK's
+            # own broadband eps=1 temperature channel, over the active
+            # filter's band -- the same units and band as Ref(T) used for
+            # the BB reference, so emissivity ratios stay consistent. Only
+            # physically meaningful for the broadband case: a mono filter
+            # uses the default band here for display only, and its
+            # emissivity tools refuse to run without a real calibration.
+            filt = self.active_filter if self.active_filter.kind == "broadband" else DEFAULT_BROADBAND_FILTER
+            rad = planck_band_radiance_map(
+                T_k_sdk, filt.lambda1_um * 1e-6, filt.lambda2_um * 1e-6) / tau
 
         if self.active_filter.kind == "mono" and cal_ok:
             # Mono/narrowband filter: invert Planck's law at the filter's
@@ -2050,6 +2059,10 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _update_cal_status_label(self):
         self.lbl_calibrating_filter.setText(f"Calibrating: {self.active_filter.describe()}")
+        f = self.active_filter
+        band = (f"{f.wavelength_um:g} µm" if f.kind == "mono"
+                else f"{f.lambda1_um:g}–{f.lambda2_um:g} µm")
+        self.btn_planck.setText(f"Compute emissivity (Planck {band})")
         cal = self.calibrations.get(self.active_filter.name)
         if cal is not None and getattr(cal, "valid", False):
             self.lbl_cal_status.setText(
@@ -2168,9 +2181,11 @@ class MainWindow(QtWidgets.QMainWindow):
           IS the detected spectral radiance -- used directly.
 
         The real object, at its true temperature T_true (thermocouple) and
-        true emissivity eps, emits (tau=1, no reflected background):
-            L_object = eps * Ref(T_true)
-        Since L_detected == L_object: eps = L_detected / Ref(T_true)
+        true emissivity eps, seen through a path of transmissivity tau (no
+        reflected background), reaches the detector as:
+            L_detected = tau * eps * Ref(T_true)
+        so: eps = L_detected / (tau * Ref(T_true)) -- the same tau
+        handling as the BB radiance method, so both methods agree.
 
         tc_temp_c overrides the Emissivity tools dialog's shared TC Temp spin
         box (used by the ROI list, where each row has its own reference
@@ -2191,7 +2206,8 @@ class MainWindow(QtWidgets.QMainWindow):
             T_cam_eps1 = float(np.nanmean(self._roi_slice(bundle.temp_c_wo_emi, roi))) + 273.15
             L_cam = self.active_filter.reference_radiance(T_cam_eps1)
 
-        return L_cam / L_true if L_true > 0 else float("nan")
+        tau = float(self.cam.transmission)
+        return L_cam / (tau * L_true) if L_true > 0 and tau > 0 else float("nan")
 
     def _emissivity_bb(self, bundle: FrameBundle, roi: Optional[Tuple[int, int, int, int]],
                       bb_radiance: Optional[float] = None) -> float:
@@ -2206,6 +2222,10 @@ class MainWindow(QtWidgets.QMainWindow):
         the Emissivity tools dialog's own behavior is unchanged."""
         bb = float(self.spin_bb_rad.value() if bb_radiance is None else bb_radiance)
         if bb <= 0:
+            return float("nan")
+        if self.active_filter.kind == "mono" and not self._active_cal_valid():
+            # Without a calibration the radiance view is a broadband
+            # fallback, not spectral radiance -- not comparable to `bb`.
             return float("nan")
         _, rad = self._bundle_view(bundle)
         measured_radiance = float(np.nanmean(self._roi_slice(rad, roi)))
