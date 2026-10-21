@@ -180,6 +180,12 @@ the **Active filter** dropdown in Parameters instantly switches which
 calibration is applied to Radiance/Temperature — no need to rebuild anything
 when you swap back and forth.
 
+Saved filters and calibrations are **loaded automatically** from disk at
+startup and again every time you click **Connect** (which re-reads them for
+the camera selected in the Camera dropdown). Only the calibrations saved for
+that camera's serial are visible; another camera's calibrations are never
+applied.
+
 ### Building a calibration
 
 Open **Tools → Calibration manager...**:
@@ -196,16 +202,26 @@ Open **Tools → Calibration manager...**:
    temperature. Enter that temperature in **BB Temp (°C)**.
 3. Click **Grab reference @ T (ROI/full)** — records the mean energy count
    over the current ROI (or the whole frame if no ROI is set) at that
-   temperature.
+   temperature. This requires the **energy bridge**: frames acquired without
+   it have no energy buffer, and the button refuses with a warning. The
+   reference points themselves are kept in memory only — they are written
+   to disk when you build the calibration, not before.
 4. Repeat step 2–3 for at least 2 (ideally 3–5) different blackbody
    temperatures spanning your range of interest.
 5. Click **Build calibration**. The fit (linear, or quadratic if a line
    isn't good enough — see [Appendix A](#appendix-a--calculation-reference))
    is reported with its R² and residuals, and is **automatically saved to
    disk** for this camera + filter.
-6. **Clear points** discards the in-progress reference points (and the
-   built calibration) for the active filter, reverting Radiance to the
-   temperature-derived fallback.
+6. **Clear points** discards the in-progress reference points and unloads
+   the built calibration for the active filter **for the current session
+   only**, reverting Radiance to the temperature-derived fallback. It does
+   **not** delete the saved calibration file: the previous calibration is
+   loaded again at the next startup or **Connect**. To replace it, build a
+   new calibration (this overwrites the file). To remove it permanently,
+   delete the filter (**Delete filter**, which deletes its file), or — for
+   the built-in Broadband filter, which can't be deleted — delete
+   `Broadband.json` from the calibration store
+   ([Appendix B.3](#b3-calibration-store)) while the app is closed.
 
 Until a filter has a calibration, Radiance mode falls back to a
 temperature-derived in-band Planck estimate rather than a real measurement
@@ -257,11 +273,42 @@ toolbar's **Save ▾**/**Open ▾** dropdown icons.
 
 Because raw energy counts are always preserved alongside the derived
 radiance/temperature, a `.irdata` recording can be **reprocessed later** if
-you improve or rebuild a filter's calibration: open the file, then use
-**Recompute from active calibration** (File menu or toolbar icon) to
-regenerate `radiance`/`temperature_corrected` from the stored `energy_u16`
-using whatever calibration is currently active — without needing to
-reconnect to the camera or redo the acquisition.
+you improve or rebuild a filter's calibration, without redoing the
+acquisition.
+
+**What opening a `.irdata` does.** Opening the file restores the filter and
+calibration that were active when it was saved, so it displays exactly what
+it displayed then:
+
+- the file's filter becomes the active filter (if no filter of that name
+  exists for the current camera, it is added to the dropdown for this
+  session only — it is not saved to disk);
+- the file's calibration **replaces, in memory**, the calibration of the
+  filter with the same name. Your saved calibration file on disk is not
+  touched.
+
+**Reprocessing with your current saved calibration.** Because of the above,
+clicking **Recompute from active calibration** straight after opening a file
+just re-applies the file's *own* calibration and gives back the same
+numbers. To use the newer calibration saved on disk instead:
+
+1. Open the `.irdata` file.
+2. Make sure the right camera is selected in the Camera dropdown, then
+   click **Connect**. This re-loads that camera's saved filters and
+   calibrations from disk, replacing the one taken from the file. The
+   recording stays loaded; the camera does not need to be plugged in (if it
+   isn't, dismiss the connection error — the calibrations were reloaded
+   before the connection attempt).
+3. Check the calibration status label in the Calibration manager shows the
+   calibration you expect, and that the correct filter is active.
+4. Click **Recompute from active calibration** (File menu or toolbar icon).
+   `radiance`/`temperature_corrected` are regenerated from the stored
+   `energy_u16`.
+5. Save the result as a new `.irdata` if you want to keep it. The new file
+   records the calibration that was actually used.
+
+Recompute needs the stored energy buffer: recordings saved without the
+energy bridge cannot be reprocessed.
 
 ### MATLAB compatibility
 
